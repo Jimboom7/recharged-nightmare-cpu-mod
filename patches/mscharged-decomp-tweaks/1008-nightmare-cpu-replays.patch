@@ -1,0 +1,236 @@
+Subject: Nightmare CPU: recorded matches and their replays
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+Recharged records every offline match as a replay (tweak patch 0071), and
+a recording or replay counts as a recorded game. The tweak is off only
+online and in a LAN session (IsNightmareCpuOn), so it also plays in a
+recorded match and its replay. For a replay to decide as its match did,
+each match's loading puts the tweak's state back as at the start
+(ResetNightmareMatch, ResetPilotMatch, ResetPilotTrickMatch,
+ResetPilotStatic).
+
+diff --git a/include/Game/AI/AiUtil.h b/include/Game/AI/AiUtil.h
+index 9d82b2549e92..d3ab032610b8 100644
+--- a/include/Game/AI/AiUtil.h
++++ b/include/Game/AI/AiUtil.h
+@@ -31,6 +31,10 @@ void MakePerpendicularPlane(const nlVector3& position, const nlVector3& normal,
+ void MakePerpendicularPlane(const nlVector3& position, unsigned short normalAngle, nlVector4& plane, float offset);
+ #if defined(MSCHARGED_TWEAKS)
+ bool IsNightmareCpuOn();
++// The tweak's state back to its start, at each match's loading
++// (GameInfoManager::ApplyDifficultySettings): a replay of a match then
++// decides as the match did, whatever was played before either of them.
++void ResetNightmareMatch();
+ class cFielder;
+ // The tweak is on and pFielder is a CPU fielder (no pad) of a team without a
+ // human player: the tweak never changes a human's teammates.
+diff --git a/include/Game/AI/Pilot.h b/include/Game/AI/Pilot.h
+index 64aa4efaf139..77c01f79bab4 100644
+--- a/include/Game/AI/Pilot.h
++++ b/include/Game/AI/Pilot.h
+@@ -15,6 +15,8 @@
+ 
+ #if defined(MSCHARGED_TWEAKS)
+ #include "Game/AI/Desire.h"
++#include <new>
++#include <string.h>
+ 
+ class cFielder;
+ class cPlayer;
+@@ -193,6 +195,29 @@ bool IsPilotLooseBall(cFielder* pFielder);
+ // DesirePass, DesireShoot).
+ bool IsPilotTeamLooseBall(cFielder* pFielder);
+ void RunPilotLooseBall(cFielder* pFielder);
++// A match's start (ResetNightmareMatch, AiUtil.cpp): the pilot's states,
++// views, plans, caches and choosers (DesireRunToNet.cpp) and the trick's
++// (Self Pass, Serve it Up: DesireShoot.cpp) as the program started them, so
++// that a replay decides as its match did.
++void ResetPilotMatch();
++void ResetPilotTrickMatch();
++// A static as the program started it: zeroed, then constructed (also the
++// members its constructor leaves out, which a static has zeroed).
++template <typename T>
++void ResetPilotStatic(T& value)
++{
++    value.~T();
++    memset((void*)&value, 0, sizeof(value));
++    ::new ((void*)&value) T;
++}
++template <typename T, int N>
++void ResetPilotStatic(T (&values)[N])
++{
++    for (int i = 0; i < N; i++)
++    {
++        ResetPilotStatic(values[i]);
++    }
++}
+ #endif // MSCHARGED_TWEAKS
+ 
+ #endif // GAME_AI_PILOT_H
+diff --git a/src/Game/AI/AiUtil.cpp b/src/Game/AI/AiUtil.cpp
+index 6350d5e2c7d1..6cd48c9f8c17 100644
+--- a/src/Game/AI/AiUtil.cpp
++++ b/src/Game/AI/AiUtil.cpp
+@@ -21,6 +21,8 @@
+ #include "Game/GameInfo.h"
+ #include "Game/Goalie.h"
+ #include "Game/InputManager.h"
++#include "Game/NetworkDebug.h"
++#include "Game/NetworkSession.h"
+ #include "Game/SAnim.h"
+ #include "Game/SAnim/pnSAnimController.h"
+ #include "Game/Task/FixedUpdateTask.h"
+@@ -884,6 +886,7 @@ void MakeRandomDirection2D(nlVector3& direction, float length)
+ bool IsNightmareCpuOn()
+ {
+     GameInfoManager* pInfo = GameInfoManager::Instance();
++    int nMode = g_pNetworkSessionBase->GetSessionMode();
+ }
+ 
+ bool IsNightmareTeam(cTeam* pTeam)
+@@ -1653,6 +1656,25 @@ void SetNightmareLevel(int nSide, int nLevel)
+     snNightmareLevel[nSide & 1] = nLevel < 1 ? 1 : (nLevel > 5 ? 5 : nLevel);
+ }
+ 
++void ResetNightmareMatch()
++{
++    // The pilot choice, the level and the traced actions; the pilot's states
++    // (DesireRunToNet.cpp) and the trick's (DesireShoot.cpp). The detail log,
++    // the timing and the labels are only text and keep going.
++    for (int i = 0; i < 2; i++)
++    {
++        snPilot[i] = -1;
++        sfPilotTime[i] = 0.0f;
++        snNightmareLevel[i] = 5;
++        for (int j = 0; j < 4; j++)
++        {
++            snLoggedAction[i][j] = -1;
++        }
++    }
++    ResetPilotMatch();
++    ResetPilotTrickMatch();
++}
++
+ int GetNightmareLevel(cTeam* pTeam)
+ {
+     return pTeam != NULL ? snNightmareLevel[pTeam->m_nSide & 1] : 5;
+diff --git a/src/Game/AI/DesireRunToNet.cpp b/src/Game/AI/DesireRunToNet.cpp
+index 9edf46e7e1df..67735ccc9e21 100644
+--- a/src/Game/AI/DesireRunToNet.cpp
++++ b/src/Game/AI/DesireRunToNet.cpp
+@@ -8214,4 +8214,64 @@ void RunPilotLooseBall(cFielder* pFielder)
+         v3Touch.z, fReach, fFree < 9.0f ? fFree : 9.0f,
+         szHit[0] != '\0' ? szHit : "none", fCharge, fOneTimer, fPass, szTakeEv);
+ }
++
++// A match's start (ResetNightmareMatch): every state of the pilot as the
++// program started it: the epoch and its caches, the views, plans and
++// judgements kept for a few ticks, the evaluators, choosers and states, the
++// memories. The tuning values are never changed, the traces and notes are
++// only text; the function statics (paths, the pass caches and picks) are
++// filled before each use.
++void ResetPilotMatch()
++{
++    snPilotEpoch = 1;
++    snPilotEpochFrame = -1;
++    ResetPilotStatic(sPilotFreeTimes);
++    ResetPilotStatic(sPilotHits);
++    snPilotHitNext = 0;
++    snDribblePaths = 0;
++    ResetPilotStatic(sDribbleView);
++    ResetPilotStatic(sPilotPassSpots);
++    ResetPilotStatic(sPilotSaveCache);
++    snPilotSaveCacheNext = 0;
++    ResetPilotStatic(sPilotPassCache);
++    ResetPilotStatic(sPilotPassEvaluator);
++    ResetPilotStatic(sReceiveView);
++    ResetPilotStatic(sReceiveHold);
++    ResetPilotStatic(sPilotBackslidePlan);
++    ResetPilotStatic(sPilotDribbleEvaluator);
++    ResetPilotStatic(sPilotShootEvaluator);
++    ResetPilotStatic(sPilotChargeEvaluator);
++    ResetPilotStatic(sPilotDekeEvaluator);
++    ResetPilotStatic(sPilotShellEvaluator);
++    ResetPilotStatic(sPilotReceiveEvaluator);
++    ResetPilotStatic(sPilotBackslideEvaluator);
++    ResetPilotStatic(sPilotChooser);
++    ResetPilotStatic(sPilotTeleport);
++    ResetPilotStatic(sPilotDribble);
++    ResetPilotStatic(sPilotCharge);
++    ResetPilotStatic(sPilotShoot);
++    ResetPilotStatic(sPilotPass);
++    ResetPilotStatic(sPilotDeke);
++    ResetPilotStatic(sPilotReceive);
++    ResetPilotStatic(sPilotBackslide);
++    for (int i = 0; i < 2; i++)
++    {
++        ResetPilotStatic(sPilotDekePlan[i]);
++        sPilotDekePlan[i].nFrame = -1;
++        snDribbleMateAvoid[i] = -1;
++        snDribbleWallFrame[i] = -1;
++        snDribbleMateFrame[i] = -1;
++        snPilotDesireChange[i] = -1;
++        PilotMemory memory = { -1, PILOT_NONE, 0, PILOT_NONE };
++        sPilotMemory[i] = memory;
++        sfPilotShotAim[i] = 0.0f;
++        snPilotShotAimFielder[i] = -1;
++        snPilotShotAimFrame[i] = 0;
++        spDribbleNoteFielder[i] = NULL;
++        snPilotScriptIgnored[i] = 0;
++        spPilotTakeover[i] = NULL;
++        PilotLooseBall looseBall = { -1, -1, -1 };
++        sPilotLooseBall[i] = looseBall;
++    }
++}
+ #endif
+diff --git a/src/Game/AI/DesireShoot.cpp b/src/Game/AI/DesireShoot.cpp
+index d8d3760e95f2..b06d3aef0f55 100644
+--- a/src/Game/AI/DesireShoot.cpp
++++ b/src/Game/AI/DesireShoot.cpp
+@@ -2880,4 +2880,23 @@ void WatchServeItUpKick(cFielder* pFielder)
+     }
+ }
+ 
++// A match's start (ResetNightmareMatch): the trick's states, estimates,
++// evaluators and Serve it Up's measured flight as the program started them.
++// The tuning values are never changed, the notes are only text.
++void ResetPilotTrickMatch()
++{
++    ResetPilotStatic(sv3SelfPassShot);
++    ResetPilotStatic(sPilotTrick);
++    ResetPilotStatic(sTrickEstimates);
++    ResetPilotStatic(sPilotSelfPassEvaluator);
++    ResetPilotStatic(sServeItUpKick);
++    ResetPilotStatic(sPilotServeItUp);
++    ResetPilotStatic(sPilotServeItUpEvaluator);
++    for (int i = 0; i < 2; i++)
++    {
++        snSelfPassFlightAction[i] = 0;
++        sfServeItUpFlight[i] = 0.64f;
++    }
++}
++
+ #endif
+diff --git a/src/Game/GameInfo.cpp b/src/Game/GameInfo.cpp
+index 6db038308854..81ce5ae7ca62 100644
+--- a/src/Game/GameInfo.cpp
++++ b/src/Game/GameInfo.cpp
+@@ -559,6 +559,9 @@ void GameInfoManager::ApplyDifficultySettings()
+     {
+         mCurrentDifficulty[1 - GetTrainingSide()] = DifficultyMap[mscharged_tweak_training_away_skill()][1];
+     }
++    // Port tweak "Nightmare CPU": each match (and its replay) starts with the
++    // tweak's state as the program started it (AiUtil.cpp).
++    ResetNightmareMatch();
+     // Port tweak "Nightmare CPU": a CPU side's chosen skill becomes the tweak's
+     // level (how precise its own moves are); the game's AI plays it at skill 5
+     // (Difficulty4.ini, Difficult 1). A human's side (7) is unchanged.
+@@ -575,6 +578,8 @@ void GameInfoManager::ApplyDifficultySettings()
+             }
+         }
+     }
++    {
++    }
+ #endif
+ }
+ 

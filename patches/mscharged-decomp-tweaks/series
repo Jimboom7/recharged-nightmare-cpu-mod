@@ -114,3 +114,13 @@
 0115-rollback-goal-emblem-read-before-the-match.patch
 0116-loading-screen-says-the-played-series.patch
 0117-competitive-set-draft-order-by-the-sent-draft.patch
+1001-nightmare-cpu-core.patch
+1002-nightmare-cpu-backslide.patch
+1003-nightmare-cpu-possession.patch
+1004-nightmare-cpu-self-pass.patch
+1005-nightmare-cpu-receive.patch
+1006-nightmare-cpu-performance.patch
+1007-nightmare-cpu-loose-ball.patch
+1008-nightmare-cpu-replays.patch
+1009-nightmare-cpu-always-on.patch
+1010-nightmare-cpu-release-log.patch

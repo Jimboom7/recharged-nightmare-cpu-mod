@@ -852,6 +852,14 @@ extern "C" __attribute__((visibility("default"))) void charged_configure_dwc_rep
     DWC_SetReportLevel(sDwcReport);
 }
 
+// Nightmare CPU fork: whether the program asked for debug-level output (the
+// entry above comes only at log level debug): a release build's Nightmare
+// CPU traces go to the log only then (the game's AiUtil.cpp, patch 1010).
+extern "C" bool mscharged_log_level_debug(void)
+{
+    return sDwcReport != 0;
+}
+
 // Host entry, between frames: the set's players' profile names (UTF-16, at
 // most 32 units, the characters the game's screens can show): this player's
 // and the opponent's; null or empty for a player who keeps the Mii name. Both

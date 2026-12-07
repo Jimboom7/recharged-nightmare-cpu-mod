@@ -1,0 +1,856 @@
+Subject: Nightmare CPU: performance
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+Cheaper checks, the same decisions: the pressure check (GetOpponentHitTime)
+asks the slide's constants once, starts where a hit first can come and
+returns at once when none can; within one pilot epoch the opponents' free
+times and earliest hits are reused. NightmareTime measures the tweak's time
+per tick by section and traces a tick over 3 ms ("slow tick").
+
+diff --git a/include/Game/AI/AiUtil.h b/include/Game/AI/AiUtil.h
+index 58c01b5502f2..9d82b2549e92 100644
+--- a/include/Game/AI/AiUtil.h
++++ b/include/Game/AI/AiUtil.h
+@@ -43,6 +43,44 @@ bool IsNightmareTeam(cTeam* pTeam);
+ // and action, the items in play and the ones the teams hold.
+ void CarrierLog(const char* format, ...);
+ void CarrierLogDetail(const char* szDetail, const char* format, ...);
++// The time the tweak's code takes (wall clock; it only feeds the traces,
++// nothing the game decides). A NightmareTime measures its scope as one
++// section; the outermost ones of a tick make the tick's total, the inner ones
++// (from NM_TIME_EV_CHOOSER on: the pilot's chooser and its evaluators by
++// family, the log) are parts of them and overlap. Every 10 s the
++// detail log gets "timing: ..." (the average and the worst tick with its
++// parts and its pressure checks); a tick over 3 ms is traced as "slow tick"
++// (at most once a second, the rest counted).
++enum eNightmareTime
++{
++    NM_TIME_PILOT_CHOICE = 0,
++    NM_TIME_TRACK,
++    NM_TIME_PILOT,
++    NM_TIME_RECEIVE,
++    NM_TIME_BOO_DEKE,
++    NM_TIME_EV_CHOOSER,
++    NM_TIME_EV_DRIBBLE,
++    NM_TIME_EV_PASS,
++    NM_TIME_EV_SHOT,
++    NM_TIME_EV_DEKE,
++    NM_TIME_EV_TRICK,
++    NM_TIME_EV_RECEIVE,
++    NM_TIME_LOG,
++    NM_TIME_COUNT,
++};
++class NightmareTime
++{
++public:
++    explicit NightmareTime(int eSection);
++    ~NightmareTime();
++
++private:
++    int meSection;
++    bool mbCounted;
++    long long mnStart;
++};
++// A pressure check (GetOpponentHitTime) and the steps of its loop it ran.
++void CountNightmareHitCheck(int nSteps);
+ // "Name [home or away] (x, y)" of a player, for the traces.
+ const char* GetCarrierLabel(cPlayer* pPlayer);
+ // Every tick for each fielder (FielderDesireMachine::Update): each action a
+diff --git a/src/Game/AI/AiUtil.cpp b/src/Game/AI/AiUtil.cpp
+index 188ba236073f..6350d5e2c7d1 100644
+--- a/src/Game/AI/AiUtil.cpp
++++ b/src/Game/AI/AiUtil.cpp
+@@ -29,6 +29,8 @@
+ #include "mscharged_tweaks.h"
+ #include <stdarg.h>
+ #include <stdio.h>
++#include <string.h>
++#include <chrono>
+ #endif
+ 
+ unsigned int nlRandom(unsigned int range);
+@@ -894,10 +896,18 @@ bool IsNightmareCpu(cFielder* pFielder)
+     return IsNightmareTeam(pFielder->m_pTeam) && pFielder->GetGlobalPad() == NULL;
+ }
+ 
++// The detail log: opened (emptied) at the first trace, written through a
++// buffer of sDetailLogBuffer bytes and flushed at most once every
++// sDetailLogFlushFrames (a flush after each entry cost a write to the disk
++// for each line on the game's thread; a crash flushes every open file,
++// session_log.cpp); it stops at sDetailLogMaxBytes.
+ static FILE* spDetailLog;
+ static bool sbDetailLogFailed;
+ static long snDetailLogBytes;
+ static const long sDetailLogMaxBytes = 256L * 1024L * 1024L;
++static const size_t sDetailLogBuffer = 256 * 1024;
++static const int sDetailLogFlushFrames = 50;
++static int snDetailLogFlushFrame;
+ 
+ static void WriteDetailLog(const char* format, ...)
+ {
+@@ -1054,6 +1064,7 @@ static void WriteDetailScene()
+ 
+ static void WriteCarrierLog(const char* szDetail, const char* format, va_list args)
+ {
++    NightmareTime time(NM_TIME_LOG);
+     char message[2048];
+     vsnprintf(message, sizeof(message), format, args);
+     int nFrame = GetFixedUpdateTask()->GetFrame();
+@@ -1068,6 +1079,10 @@ static void WriteCarrierLog(const char* szDetail, const char* format, va_list ar
+             spDetailLog = fopen("nightmare-cpu-detail.log", "w");
+         }
+         sbDetailLogFailed = spDetailLog == NULL;
++        if (spDetailLog != NULL)
++        {
++            setvbuf(spDetailLog, NULL, _IOFBF, sDetailLogBuffer);
++        }
+     }
+     WriteDetailLog("[frame %d, %.2f s] %s\n", nFrame, fTime, message);
+     if (szDetail != NULL && szDetail[0] != '\0')
+@@ -1075,8 +1090,10 @@ static void WriteCarrierLog(const char* szDetail, const char* format, va_list ar
+         WriteDetailLog("  details: %s\n", szDetail);
+     }
+     WriteDetailScene();
++    if (spDetailLog != NULL && (nFrame < snDetailLogFlushFrame || nFrame - snDetailLogFlushFrame >= sDetailLogFlushFrames))
+     {
+         fflush(spDetailLog);
++        snDetailLogFlushFrame = nFrame;
+     }
+ }
+ 
+@@ -1096,6 +1113,236 @@ void CarrierLogDetail(const char* szDetail, const char* format, ...)
+     va_end(args);
+ }
+ 
++// The tweak's timing (NightmareTime, AiUtil.h): per tick each section's
++// time (only its outermost scope), the total (the outermost scopes of any
++// section) and the pressure checks; per window of sTimingWindow seconds the
++// sums and the worst tick. A tick closes when the first scope of a later
++// frame starts (before its clock).
++static const char* sTimingNames[NM_TIME_COUNT] = { "pilot choice", "tracking", "pilot", "receive", "Boo deke",
++    "chooser", "dribble", "passes", "shots", "dekes", "tricks", "receptions", "log" };
++static const float sTimingWindow = 10.0f;
++static const long long sTimingSlowTick = 3000000LL;
++struct NightmareTiming
++{
++    int nFrame;
++    int nDepth;
++    int anDepth[NM_TIME_COUNT];
++    long long nTotalStart;
++    long long nTick;
++    long long anTick[NM_TIME_COUNT];
++    int nHitChecks;
++    int nHitSteps;
++    int nWindowStart;
++    int nWindowTicks;
++    long long nWindowTotal;
++    long long anWindow[NM_TIME_COUNT];
++    long long nWindowHitChecks;
++    long long nWindowHitSteps;
++    long long nWorst;
++    int nWorstFrame;
++    long long anWorst[NM_TIME_COUNT];
++    int nWorstHitChecks;
++    int nWorstHitSteps;
++    int nSlow;
++    int nSlowUnlogged;
++    int nSlowLoggedFrame;
++};
++static NightmareTiming sTiming = { -1 };
++
++static long long GetTimingNow()
++{
++    return (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(
++        std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++
++static float GetTimingMs(long long nTime)
++{
++    return (float)((double)nTime / 1000000.0);
++}
++
++// The sections with at least nMin nanoseconds, largest first (in ms, with
++// nDigits decimals).
++static void DescribeTimingParts(const long long* anTime, long long nMin, int nDigits, char* szText, int nSize)
++{
++    int nLength = 0;
++    szText[0] = '\0';
++    bool abUsed[NM_TIME_COUNT] = {};
++    for (int n = 0; n < NM_TIME_COUNT && nLength < nSize; n++)
++    {
++        int nBest = -1;
++        for (int i = 0; i < NM_TIME_COUNT; i++)
++        {
++            if (!abUsed[i] && anTime[i] >= nMin && (nBest < 0 || anTime[i] > anTime[nBest]))
++            {
++                nBest = i;
++            }
++        }
++        if (nBest < 0)
++        {
++            break;
++        }
++        abUsed[nBest] = true;
++        nLength += snprintf(szText + nLength, nSize - nLength, "%s%s %.*f", nLength > 0 ? ", " : "",
++            sTimingNames[nBest], nDigits, GetTimingMs(anTime[nBest]));
++    }
++    if (nLength == 0)
++    {
++        snprintf(szText, nSize, "none of note");
++    }
++}
++
++static void CloseNightmareTick()
++{
++    NightmareTiming& t = sTiming;
++    int nFrame = t.nFrame;
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    char szParts[400];
++    if (t.nTick > sTimingSlowTick)
++    {
++        t.nSlow++;
++        if (t.nSlowLoggedFrame >= 0 && nFrame - t.nSlowLoggedFrame < (int)(1.0f / fTick) && nFrame >= t.nSlowLoggedFrame)
++        {
++            t.nSlowUnlogged++;
++        }
++        else
++        {
++            DescribeTimingParts(t.anTick, 50000LL, 2, szParts, sizeof(szParts));
++            char szLine[700];
++            snprintf(szLine, sizeof(szLine), "Nightmare CPU [frame %d, %.2f s]: timing: slow tick: %.2f ms (%s); "
++                "%d pressure checks, %d steps", nFrame, (float)nFrame * fTick, GetTimingMs(t.nTick), szParts,
++                t.nHitChecks, t.nHitSteps);
++            if (t.nSlowUnlogged > 0)
++            {
++                int nLength = (int)strlen(szLine);
++                snprintf(szLine + nLength, sizeof(szLine) - nLength, " (%d more over 3 ms since the last)",
++                    t.nSlowUnlogged);
++            }
++            WriteDetailLog("%s\n", szLine);
++            t.nSlowLoggedFrame = nFrame;
++            t.nSlowUnlogged = 0;
++        }
++    }
++    t.nWindowTicks++;
++    t.nWindowTotal += t.nTick;
++    t.nWindowHitChecks += t.nHitChecks;
++    t.nWindowHitSteps += t.nHitSteps;
++    for (int i = 0; i < NM_TIME_COUNT; i++)
++    {
++        t.anWindow[i] += t.anTick[i];
++    }
++    if (t.nTick > t.nWorst)
++    {
++        t.nWorst = t.nTick;
++        t.nWorstFrame = nFrame;
++        t.nWorstHitChecks = t.nHitChecks;
++        t.nWorstHitSteps = t.nHitSteps;
++        for (int i = 0; i < NM_TIME_COUNT; i++)
++        {
++            t.anWorst[i] = t.anTick[i];
++        }
++    }
++    // The window's report (ticks without any of the tweak's code count as 0).
++    int nFrames = nFrame - t.nWindowStart;
++    if (nFrames < 0 || (float)nFrames * fTick >= sTimingWindow)
++    {
++        if (nFrames > 0)
++        {
++            long long anAverage[NM_TIME_COUNT];
++            for (int i = 0; i < NM_TIME_COUNT; i++)
++            {
++                anAverage[i] = t.anWindow[i] / nFrames;
++            }
++            char szAverage[400];
++            DescribeTimingParts(anAverage, 1000LL, 3, szAverage, sizeof(szAverage));
++            DescribeTimingParts(t.anWorst, 50000LL, 2, szParts, sizeof(szParts));
++            WriteDetailLog("[frame %d, %.2f s] timing (%.1f s, %d ticks): the tweak's code %.3f ms a tick on average "
++                           "(%s), %.0f pressure checks a tick (%.0f steps); the worst %.2f ms at frame %d "
++                           "(%s; %d pressure checks, %d steps); %d ticks over 3 ms\n",
++                nFrame, (float)nFrame * fTick, (float)nFrames * fTick, nFrames, GetTimingMs(t.nWindowTotal / nFrames),
++                szAverage, (double)t.nWindowHitChecks / nFrames, (double)t.nWindowHitSteps / nFrames,
++                GetTimingMs(t.nWorst), t.nWorstFrame, szParts, t.nWorstHitChecks, t.nWorstHitSteps, t.nSlow);
++        }
++        t.nWindowStart = nFrame;
++        t.nWindowTicks = 0;
++        t.nWindowTotal = 0;
++        t.nWindowHitChecks = 0;
++        t.nWindowHitSteps = 0;
++        t.nWorst = 0;
++        t.nWorstFrame = nFrame;
++        t.nSlow = 0;
++        for (int i = 0; i < NM_TIME_COUNT; i++)
++        {
++            t.anWindow[i] = 0;
++        }
++    }
++    t.nTick = 0;
++    t.nHitChecks = 0;
++    t.nHitSteps = 0;
++    for (int i = 0; i < NM_TIME_COUNT; i++)
++    {
++        t.anTick[i] = 0;
++    }
++}
++
++NightmareTime::NightmareTime(int eSection)
++    : meSection(eSection)
++    , mbCounted(false)
++    , mnStart(0)
++{
++    if (!IsNightmareCpuOn() || eSection < 0 || eSection >= NM_TIME_COUNT)
++    {
++        return;
++    }
++    NightmareTiming& t = sTiming;
++    int nFrame = GetFixedUpdateTask()->GetFrame();
++    if (t.nDepth == 0 && nFrame != t.nFrame)
++    {
++        if (t.nFrame < 0)
++        {
++            t.nWindowStart = nFrame;
++            t.nSlowLoggedFrame = -1;
++        }
++        else
++        {
++            CloseNightmareTick();
++        }
++        t.nFrame = nFrame;
++    }
++    mbCounted = t.anDepth[eSection] == 0;
++    t.anDepth[eSection]++;
++    mnStart = GetTimingNow();
++    if (t.nDepth++ == 0)
++    {
++        t.nTotalStart = mnStart;
++    }
++}
++
++NightmareTime::~NightmareTime()
++{
++    if (mnStart == 0)
++    {
++        return;
++    }
++    NightmareTiming& t = sTiming;
++    long long nNow = GetTimingNow();
++    t.anDepth[meSection]--;
++    if (mbCounted)
++    {
++        t.anTick[meSection] += nNow - mnStart;
++    }
++    if (--t.nDepth == 0)
++    {
++        t.nTick += nNow - t.nTotalStart;
++    }
++}
++
++void CountNightmareHitCheck(int nSteps)
++{
++    sTiming.nHitChecks++;
++    sTiming.nHitSteps += nSteps;
++}
++
+ // "Name [home or away] (x, y)", from a small ring of buffers (a few per
+ // trace).
+ const char* GetCarrierLabel(cPlayer* pPlayer)
+@@ -1291,6 +1538,7 @@ static cPlayer* ChooseNightmarePilot(cTeam* pTeam, cPlayer* pCurrent, float fHel
+ 
+ void UpdateNightmarePilot(cTeam* pTeam, float fDeltaT)
+ {
++    NightmareTime time(NM_TIME_PILOT_CHOICE);
+     int nSide = pTeam->m_nSide & 1;
+     cPlayer* pCurrent = GetPilotPlayer(pTeam, snPilot[nSide]);
+     if (!IsNightmareTeam(pTeam) || !(g_pGame->IsGameplayOrOvertime() || g_pGame->GetGameState() == GS_KICKOFF))
+diff --git a/src/Game/AI/DesireRunToNet.cpp b/src/Game/AI/DesireRunToNet.cpp
+index 810e1bde9bd5..e666d4e89794 100644
+--- a/src/Game/AI/DesireRunToNet.cpp
++++ b/src/Game/AI/DesireRunToNet.cpp
+@@ -529,8 +529,32 @@ static void ResetPilotReaction(PilotReaction* pReaction)
+ // else to 1, over his slide decel time (CharTweaks.ini 0.06 to 0.1 s, then
+ // 0.3 to 0.4 s by Slide Tackle, the terrain's slipperiness scaling both), so
+ // a short slide (Boo) reaches only about 2.
++// Port tweak "Nightmare CPU", performance: a slide's constants, asked once
++// for the loops that need its distance every step (the speed asks the
++// mushroom and star desires).
++struct CarrierSlide
++{
++    float fSpeed;
++    float fEndSpeed;
++    float fSlideTime;
++    float fDecelTime;
++};
++
++static void GetCarrierSlide(cFielder* pOpponent, CarrierSlide* pSlide)
+ {
+     PlayerTweaks* pTweaks = pOpponent->GetTweaks();
++    pSlide->fSpeed = pOpponent->GetSlideAttackSpeed(0);
++    pSlide->fEndSpeed = pOpponent->m_pBall != NULL ? GetJogSpeed(pTweaks) : 1.0f;
++    pSlide->fSlideTime = GetSlideTime(pTweaks);
++    pSlide->fDecelTime = GetSlideDecelTime(pTweaks);
++}
++
++static float GetCarrierSlideDistance(const CarrierSlide& slide, float fTime)
++{
++    float fSpeed = slide.fSpeed;
++    float fEndSpeed = slide.fEndSpeed;
++    float fSlideTime = slide.fSlideTime;
++    float fDecelTime = slide.fDecelTime;
+     if (fTime <= fSlideTime)
+     {
+         return fSpeed * fTime;
+@@ -544,6 +568,13 @@ static void ResetPilotReaction(PilotReaction* pReaction)
+     return fSpeed * fTime - fSlow * fSlowing * fSlowing;
+ }
+ 
++static float GetCarrierSlideDistance(cFielder* pOpponent, float fTime)
++{
++    CarrierSlide slide;
++    GetCarrierSlide(pOpponent, &slide);
++    return GetCarrierSlideDistance(slide, fTime);
++}
++
+ // When pOpponent can act again (below).
+ static float GetOpponentFreeTime(cFielder* pOpponent);
+ 
+@@ -567,6 +598,8 @@ static bool CanCarrierEscapeSlide(cFielder* pFielder, cFielder* pOpponent, float
+     float fGoalX = fabsf(cField::GetGoalLineX(1U)) - 1.0f;
+     float fSideY = fabsf(cField::GetSidelineY(1U)) - 1.0f;
+     float fStart = GetOpponentFreeTime(pOpponent);
++    CarrierSlide slide;
++    GetCarrierSlide(pOpponent, &slide);
+     for (int n = 0; n * sDribbleStep < 0x10000; n++)
+     {
+         float fCos;
+@@ -575,6 +608,7 @@ static bool CanCarrierEscapeSlide(cFielder* pFielder, cFielder* pOpponent, float
+         bool bEscapes = true;
+         for (float fTime = 0.0f; bEscapes; fTime += fTick)
+         {
++            float fReach = fTime < fStart ? 0.0f : GetCarrierSlideDistance(slide, fTime - fStart);
+             if (fReach < 0.0f)
+             {
+                 break;
+@@ -822,6 +856,9 @@ struct DribblePath
+     // The point where he runs into the wall (his way along it is less than
+     // sDribbleWallSlide of his run; -1: none).
+     int nWall;
++    // Port tweak "Nightmare CPU", performance: the fastest it moves (the
++    // pressure's early bound, ComputeOpponentHitTime).
++    float fMaxSpeed;
+ };
+ 
+ // Where the spot is after nTick ticks (fTime): on pPath, else from v3Spot
+@@ -942,7 +979,61 @@ static float GetOpponentRunDistance(float fTime, float fStartSpeed, float fMaxSp
+ // a reaction or fall), the rest of its animation (frames at 30 a second, at
+ // its playback speed; a fall that goes on into getting up counts only its
+ // current animation: a lower bound, the safe side).
++// Port tweak "Nightmare CPU", performance: what several rules ask for again
++// within one decision is kept for it (the opponents' free time, the earliest
++// hits by their inputs). A decision is a pilot epoch: each entry from the
++// game (TrackPilot, DesirePilot::Update, the receive's, the Boo deke's, the
++// pass spot's trace) and each change of state starts a new one; nothing in
++// the game moves within it. Also keyed by the frame.
++static int snPilotEpoch = 1;
++static int snPilotEpochFrame = -1;
++
++static void BeginPilotEpoch()
++{
++    snPilotEpoch++;
++    snPilotEpochFrame = GetFixedUpdateTask()->GetFrame();
++}
++
++static bool IsPilotEpoch(int nEpoch)
++{
++    return nEpoch == snPilotEpoch && snPilotEpochFrame == GetFixedUpdateTask()->GetFrame();
++}
++
++static float ComputeOpponentFreeTime(cFielder* pOpponent);
++struct PilotFreeTimeEntry
++{
++    cFielder* pOpponent;
++    int nEpoch;
++    float fFree;
++};
++static PilotFreeTimeEntry sPilotFreeTimes[10];
++
+ static float GetOpponentFreeTime(cFielder* pOpponent)
++{
++    int nFree = -1;
++    for (int i = 0; i < 10; i++)
++    {
++        PilotFreeTimeEntry& entry = sPilotFreeTimes[i];
++        if (entry.pOpponent == pOpponent && IsPilotEpoch(entry.nEpoch))
++        {
++            return entry.fFree;
++        }
++        if (nFree < 0 && !IsPilotEpoch(entry.nEpoch))
++        {
++            nFree = i;
++        }
++    }
++    float fFree = ComputeOpponentFreeTime(pOpponent);
++    if (nFree >= 0)
++    {
++        sPilotFreeTimes[nFree].pOpponent = pOpponent;
++        sPilotFreeTimes[nFree].nEpoch = snPilotEpoch;
++        sPilotFreeTimes[nFree].fFree = fFree;
++    }
++    return fFree;
++}
++
++static float ComputeOpponentFreeTime(cFielder* pOpponent)
+ {
+     float fFree = 0.0f;
+     DesireFrozen* pFrozen = (DesireFrozen*)GetConcurrentState(pOpponent->m_pAIContext->mScriptMachine,
+@@ -992,8 +1083,29 @@ static float GetOpponentFreeTime(cFielder* pOpponent)
+ // goes on from there at once (no reaction).
+ // pPath (the Dribble's): the spot runs along it instead (GetCarrierSpotAt),
+ // looked at only as far as it goes.
++static float ComputeOpponentHitTime(float fSpotWidth, cFielder* pOpponent, const nlVector3& v3Spot,
++    const nlVector3& v3Velocity, bool bHit, bool* pUnderWay, float fReactFrom, const DribblePath* pPath, int* pSteps);
++
+ static float GetOpponentHitTime(float fSpotWidth, cFielder* pOpponent, const nlVector3& v3Spot,
+     const nlVector3& v3Velocity, bool bHit, bool* pUnderWay, float fReactFrom = -1.0f, const DribblePath* pPath = NULL)
++{
++    int nSteps = 0;
++    float fTime = ComputeOpponentHitTime(fSpotWidth, pOpponent, v3Spot, v3Velocity, bHit, pUnderWay, fReactFrom, pPath,
++        &nSteps);
++    CountNightmareHitCheck(nSteps);
++    return fTime;
++}
++
++// Port tweak "Nightmare CPU", performance: where the loop below starts.
++// Until then no hit can be: his reach is at most fCoast, plus the hit's
++// reach, plus the fastest of his chase, slide and the slide's end speed times
++// the time he is free (each distance the loop adds grows at most at one of
++// these), while the spot is at least its distance less its own way (its
++// speed times the time) away; sHitBoundSlack covers nlSqrt's estimate.
++static float sHitBoundSlack = 0.1f;
++
++static float ComputeOpponentHitTime(float fSpotWidth, cFielder* pOpponent, const nlVector3& v3Spot,
++    const nlVector3& v3Velocity, bool bHit, bool* pUnderWay, float fReactFrom, const DribblePath* pPath, int* pSteps)
+ {
+     *pUnderWay = false;
+     const nlVector3& v3Opponent = pOpponent->m_DetChar.m_v3Position;
+@@ -1176,6 +1288,31 @@ static float GetOpponentHitTime(float fSpotWidth, cFielder* pOpponent, const nlV
+     fStartSpeed = fStartSpeed < fChase ? fStartSpeed : fChase;
+     float fAccel = GetRunAccel(pTweaks);
+     float fAccelTime = fAccel > 0.01f ? (fChase - fStartSpeed) / fAccel : 0.0f;
++    CarrierSlide slide;
++    GetCarrierSlide(pOpponent, &slide);
++    // The first time a hit can be (sHitBoundSlack).
++    float fFastest = fChase > slide.fSpeed ? fChase : slide.fSpeed;
++    fFastest = fFastest > slide.fEndSpeed ? fFastest : slide.fEndSpeed;
++    float fSpotSpeed = pPath != NULL ? pPath->fMaxSpeed
++                                     : nlSqrt(v3Velocity.x * v3Velocity.x + v3Velocity.y * v3Velocity.y, true);
++    float fGap = fDistance - fContact - fCoast - (bHit ? fHitReach : 0.0f) - sHitBoundSlack;
++    float fEarliest = 0.0f;
++    if (fGap > 0.0f)
++    {
++        if (fGap <= fSpotSpeed * fDelay)
++        {
++            fEarliest = fGap / fSpotSpeed;
++        }
++        else
++        {
++            fEarliest = fSpotSpeed + fFastest > 0.001f ? (fGap + fFastest * fDelay) / (fSpotSpeed + fFastest) : 99.0f;
++        }
++    }
++    float fLookUntil = pPath != NULL ? (float)(pPath->nPoints - 1) * fTick : sPressureHorizon;
++    if (fEarliest > fLookUntil + fTick)
++    {
++        return 99.0f;
++    }
+     int nTick = 0;
+     for (float fTime = 0.0f; fTime <= sPressureHorizon; fTime += fTick, nTick++)
+     {
+@@ -1183,6 +1320,11 @@ static float GetOpponentHitTime(float fSpotWidth, cFielder* pOpponent, const nlV
+         {
+             break;
+         }
++        if (fTime < fEarliest - fTick)
++        {
++            continue;
++        }
++        (*pSteps)++;
+         float fFree = fTime - fDelay;
+         float fReach = 0.0f;
+         if (fFree < 0.0f && fCoastFrom >= 0.0f && fTime > fCoastFrom)
+@@ -1218,6 +1360,7 @@ static float GetOpponentHitTime(float fSpotWidth, cFielder* pOpponent, const nlV
+             {
+                 float fLimit = nSplit == 0 ? fSlideWorth : fSlideFull;
+                 float fSlide = fFree < fLimit ? fFree : fLimit;
++                float fSlideDistance = GetCarrierSlideDistance(slide, fSlide);
+                 float fRunSlide = GetOpponentRunDistance(fFree - fSlide, fStartSpeed, fChase, fAccel, fAccelTime)
+                     + (fSlideDistance > 0.0f ? fSlideDistance : 0.0f);
+                 fReach = fRunSlide > fReach ? fRunSlide : fReach;
+@@ -1261,9 +1404,86 @@ static float GetOpponentHitTime(float fSpotWidth, cFielder* pOpponent, const nlV
+ // what, and whether it is a tackle under way; szWhat (optional) a trace
+ // text. A large value for none. End lags and safety margins are the
+ // caller's.
++static float ComputeCarrierEarliestHit(cFielder* pFielder, const nlVector3& v3Spot, const nlVector3& v3Velocity,
++    bool bItems, cFielder* const* apIgnore, int nIgnore, CarrierHit* pHit, char* szWhat, int nWhatSize,
++    float fItemsFrom, float fReactFrom);
++
++// Port tweak "Nightmare CPU", performance: the results of this pilot epoch
++// (BeginPilotEpoch) by all their inputs (none with opponents ignored); the
++// trace text only when it was asked for.
++struct PilotHitEntry
++{
++    int nEpoch;
++    cFielder* pFielder;
++    nlVector3 v3Spot;
++    nlVector3 v3Velocity;
++    bool bItems;
++    float fItemsFrom;
++    float fReactFrom;
++    float fFirst;
++    CarrierHit hit;
++    bool bWhat;
++    char szWhat[160];
++};
++static PilotHitEntry sPilotHits[16];
++static int snPilotHitNext;
++
++static bool IsPilotHitEntry(const PilotHitEntry& entry, cFielder* pFielder, const nlVector3& v3Spot,
++    const nlVector3& v3Velocity, bool bItems, float fItemsFrom, float fReactFrom)
++{
++    return IsPilotEpoch(entry.nEpoch) && entry.pFielder == pFielder && entry.v3Spot.x == v3Spot.x
++        && entry.v3Spot.y == v3Spot.y && entry.v3Spot.z == v3Spot.z && entry.v3Velocity.x == v3Velocity.x
++        && entry.v3Velocity.y == v3Velocity.y && entry.v3Velocity.z == v3Velocity.z && entry.bItems == bItems
++        && entry.fItemsFrom == fItemsFrom && entry.fReactFrom == fReactFrom;
++}
++
+ static float GetCarrierEarliestHit(cFielder* pFielder, const nlVector3& v3Spot, const nlVector3& v3Velocity,
+     bool bItems, cFielder* const* apIgnore, int nIgnore, CarrierHit* pHit, char* szWhat, int nWhatSize,
+     float fItemsFrom, float fReactFrom)
++{
++    if (nIgnore > 0)
++    {
++        return ComputeCarrierEarliestHit(pFielder, v3Spot, v3Velocity, bItems, apIgnore, nIgnore, pHit, szWhat,
++            nWhatSize, fItemsFrom, fReactFrom);
++    }
++    for (int i = 0; i < 16; i++)
++    {
++        const PilotHitEntry& entry = sPilotHits[i];
++        if (IsPilotHitEntry(entry, pFielder, v3Spot, v3Velocity, bItems, fItemsFrom, fReactFrom)
++            && (szWhat == NULL || entry.bWhat))
++        {
++            *pHit = entry.hit;
++            if (szWhat != NULL)
++            {
++                snprintf(szWhat, nWhatSize, "%s", entry.szWhat);
++            }
++            return entry.fFirst;
++        }
++    }
++    PilotHitEntry& entry = sPilotHits[snPilotHitNext];
++    snPilotHitNext = (snPilotHitNext + 1) % 16;
++    entry.bWhat = szWhat != NULL;
++    entry.szWhat[0] = '\0';
++    entry.fFirst = ComputeCarrierEarliestHit(pFielder, v3Spot, v3Velocity, bItems, NULL, 0, &entry.hit,
++        entry.bWhat ? entry.szWhat : NULL, sizeof(entry.szWhat), fItemsFrom, fReactFrom);
++    entry.nEpoch = snPilotEpoch;
++    entry.pFielder = pFielder;
++    entry.v3Spot = v3Spot;
++    entry.v3Velocity = v3Velocity;
++    entry.bItems = bItems;
++    entry.fItemsFrom = fItemsFrom;
++    entry.fReactFrom = fReactFrom;
++    *pHit = entry.hit;
++    if (szWhat != NULL)
++    {
++        snprintf(szWhat, nWhatSize, "%s", entry.szWhat);
++    }
++    return entry.fFirst;
++}
++
++static float ComputeCarrierEarliestHit(cFielder* pFielder, const nlVector3& v3Spot, const nlVector3& v3Velocity,
++    bool bItems, cFielder* const* apIgnore, int nIgnore, CarrierHit* pHit, char* szWhat, int nWhatSize,
++    float fItemsFrom, float fReactFrom)
+ {
+     float fFirst = 99.0f;
+     pHit->pOpponent = NULL;
+@@ -1557,6 +1777,8 @@ static void BuildDribblePath(cFielder* pFielder, unsigned short aHeading, Dribbl
+     float fWidth = GetCarrierWidth(pFielder);
+     float fStartRoom = GetPilotWallRoom(fX, fY) - sDribbleWallStart;
+     float fMinRoom = fWidth < fStartRoom ? fWidth : fStartRoom;
++    // Port tweak "Nightmare CPU", performance: the pressure's early bound.
++    pPath->fMaxSpeed = fSpeed;
+     float fCos = 1.0f;
+     float fSin = 0.0f;
+     nlSinCos(&fSin, &fCos, aMove);
+@@ -1601,6 +1823,7 @@ static void BuildDribblePath(cFielder* pFielder, unsigned short aHeading, Dribbl
+             aMove = aNext;
+             fSpeed = SeekSpeed(fSpeed, fRun, fAccel, fDecel, fTick);
+         }
++        pPath->fMaxSpeed = fSpeed > pPath->fMaxSpeed ? fSpeed : pPath->fMaxSpeed;
+         float fStep = fTick * fSpeed;
+         float fNextX = fX + fStep * fCos;
+         float fNextY = fY + fStep * fSin;
+@@ -1712,6 +1935,9 @@ static float GetOpponentTackleNow(float fSpotWidth, cFielder* pOpponent, const D
+     float fHitWindow = sPressureReachShare * (fHitEnd - fHitStart);
+     fHitWindow = fHitWindow > 0.01f ? fHitWindow : 0.01f;
+     float fHitReach = GetFielderHitReach(pOpponent);
++    // Port tweak "Nightmare CPU", performance: the slide's constants once.
++    CarrierSlide slide;
++    GetCarrierSlide(pOpponent, &slide);
+     float fBest = 99.0f;
+     int nStarts = (int)((fFrom + sTackleApproachTime) / sTackleApproachStep + 0.5f) + 1;
+     for (int k = 0; k < nStarts; k++)
+@@ -1733,6 +1959,7 @@ static float GetOpponentTackleNow(float fSpotWidth, cFielder* pOpponent, const D
+             {
+                 continue;
+             }
++            float fSlide = GetCarrierSlideDistance(slide, fTime);
+             if (fSlide < 0.0f && fTime > fHitEnd)
+             {
+                 break;
+@@ -2165,6 +2392,7 @@ static void NoteDribbleView(cFielder* pFielder, DribbleView& view)
+ // again); else the way it runs again (current).
+ static void UpdateDribbleView(cFielder* pFielder)
+ {
++    NightmareTime time(NM_TIME_EV_DRIBBLE);
+     DribbleView& view = GetDribbleView(pFielder);
+     DribbleGoal goal;
+     GetDribbleGoal(pFielder, &goal);
+@@ -2773,6 +3001,7 @@ static void GetPilotPassSpot(cFielder* pPasser, cFielder* pMate, bool bLob, floa
+ 
+ void DescribePilotPassSpot(cFielder* pMate, bool bLob, const nlVector3& v3Actual, char* szText, int nSize)
+ {
++    BeginPilotEpoch();
+     int nIndex = pMate->m_DetPlayer.m_ID;
+     const PilotPassSpotRecord* pRecord
+         = nIndex >= 0 && nIndex < 4 ? &sPilotPassSpots[pMate->m_pTeam->m_nSide & 1][nIndex] : NULL;
+@@ -2888,6 +3117,7 @@ static void JudgePassRun(cFielder* pMate, PilotPassRating* pRating)
+     int nRun = (int)((pRating->fContact + pRating->fLag) / fTick + 0.5f);
+     int nPoints = (int)(sDribbleHorizon / fTick + 0.5f) + 1;
+     sMatePath.nPoints = nPoints < DRIBBLE_PATH_POINTS ? nPoints : DRIBBLE_PATH_POINTS;
++    sMatePath.fMaxSpeed = fRunSpeed;
+     float fLast = (float)(sMatePath.nPoints - 1) * fTick;
+     float fBest = -99.0f;
+     pRating->v3RunEnd = v3Spot;
+@@ -4401,6 +4631,7 @@ static float EvPassRating(cFielder* pPasser, const PilotPassRating& rating, floa
+ static void RatePilotPasses(cFielder* pFielder, const nlVector3& v3From, float fDelay, bool bFromVolley,
+     PilotPassCache* pCache)
+ {
++    NightmareTime time(NM_TIME_EV_PASS);
+     pCache->nFrame = GetFixedUpdateTask()->GetFrame();
+     for (int i = 0; i < 4; i++)
+     {
+@@ -5994,6 +6225,33 @@ bool IsPilotActionAllowed(ePilotState eState, int eAction)
+ 
+ static void ResetPilotSkips(int nSide);
+ 
++// Port tweak "Nightmare CPU", performance: the timing section of an action's
++// evaluator (NightmareTime: its family).
++static int GetPilotTimeSection(int eAction)
++{
++    switch (eAction)
++    {
++    case PILOT_ACTION_DRIBBLE:
++        return NM_TIME_EV_DRIBBLE;
++    case PILOT_ACTION_PASS:
++        return NM_TIME_EV_PASS;
++    case PILOT_ACTION_SHOOT:
++    case PILOT_ACTION_CHARGE:
++        return NM_TIME_EV_SHOT;
++    case PILOT_ACTION_DEKE:
++    case PILOT_ACTION_SHELL:
++        return NM_TIME_EV_DEKE;
++    case PILOT_ACTION_SELF_PASS:
++    case PILOT_ACTION_SERVE_IT_UP:
++        return NM_TIME_EV_TRICK;
++    case PILOT_ACTION_RECEIVE:
++    case PILOT_ACTION_BACKSLIDE:
++        return NM_TIME_EV_RECEIVE;
++    default:
++        return -1;
++    }
++}
++
+ // The chooser (one per side): every tick of an open state (its action, see
+ // GetPilotStateAction) each action its state allows (IsPilotActionAllowed)
+ // that is possible now gives its EV, in the order of ePilotAction (the
+@@ -6042,6 +6300,7 @@ public:
+ 
+     bool Choose(cFielder* pFielder, ePilotState eState, PilotNext* pNext)
+     {
++        NightmareTime time(NM_TIME_EV_CHOOSER);
+         static char szReason[1400];
+         int nSide = pFielder->m_pTeam->m_nSide & 1;
+         ResetPilotSkips(nSide);
+@@ -6085,6 +6344,12 @@ public:
+             return false;
+         }
+         PilotOption& best = maOptions[eBest];
++        bool bConfirmed;
++        {
++            NightmareTime confirm(GetPilotTimeSection(eBest));
++            bConfirmed = GetPilotEvaluator(eBest)->Confirm(s, &best);
++        }
++        if (!bConfirmed || !best.bPossible
+             || (maOptions[eStay].bPossible
+                 && best.fEv + GetNoise(eBest, s.nLevelsBelowTop)
+                     < maOptions[eStay].fEv + GetNoise(eStay, s.nLevelsBelowTop) + sEvSwitchMargin))
+@@ -6204,6 +6469,7 @@ private:
+         {
+             return;
+         }
++        NightmareTime time(GetPilotTimeSection(eAction));
+         const char* pWhyNot = NULL;
+         if (!pEvaluator->IsPossible(*s, &pWhyNot))
+         {
+@@ -7394,6 +7660,8 @@ bool TrackPilot(cFielder* pFielder)
+     {
+         return false;
+     }
++    NightmareTime time(NM_TIME_TRACK);
++    BeginPilotEpoch();
+     // The teleport's trace while its deke runs.
+     WatchPilotTeleport(pFielder);
+     // Serve it Up's kick after its shot started (the pilot ends with it).
+@@ -7437,6 +7705,7 @@ bool TrackPilot(cFielder* pFielder)
+ // its state, traced once).
+ static bool ChangePilotState(cFielder* pFielder, PilotMemory& memory, const PilotNext& next)
+ {
++    BeginPilotEpoch();
+     int nSide = pFielder->m_pTeam->m_nSide & 1;
+     PilotState* pState = GetPilotState(nSide, memory.eState);
+     PilotState* pNew = GetPilotState(nSide, next.eState);
+@@ -7561,6 +7830,8 @@ static int snPilotScriptIgnored[2];
+ 
+ void StartPilotReceive(cFielder* pFielder)
+ {
++    NightmareTime time(NM_TIME_RECEIVE);
++    BeginPilotEpoch();
+     DesireBackslide::ResetForPass(pFielder);
+     if (!IsNightmareCpu(pFielder))
+     {
+@@ -7583,6 +7854,7 @@ void StartPilotReceive(cFielder* pFielder)
+ 
+ bool IgnorePilotScriptReceive(cFielder* pFielder, int nDesire)
+ {
++    BeginPilotEpoch();
+     DesireReceivePass* pReceive = GetPilotReception(pFielder);
+     int nSide = pFielder->m_pTeam->m_nSide & 1;
+     // Also after the contact while the reception's animation runs (the ball
+@@ -7613,6 +7885,8 @@ bool RunPilotReceive(cFielder* pFielder, DesireReceivePass* pReceive, float fDel
+     {
+         return false;
+     }
++    NightmareTime time(NM_TIME_RECEIVE);
++    BeginPilotEpoch();
+     int nSide = pFielder->m_pTeam->m_nSide & 1;
+     PilotMemory& memory = sPilotMemory[nSide];
+     int nIndex = GetPilotFielderIndex(pFielder);
+@@ -7712,6 +7986,8 @@ bool DesirePilot::Initialize(void* context)
+ 
+ void DesirePilot::Update(DesireUpdate* update, float fDeltaT)
+ {
++    NightmareTime time(NM_TIME_PILOT);
++    BeginPilotEpoch();
+     if (!HasPilotControl(m_pFielder))
+     {
+         *update = DESIRE_FINISHED;

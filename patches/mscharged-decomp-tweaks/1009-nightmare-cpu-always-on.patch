@@ -1,0 +1,109 @@
+Subject: Nightmare CPU: always on
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+No switch: the official program knows none, so these game modules play the
+tweak wherever its gate allows (not online, not in a LAN session; Strikers
+101 and the Striker Challenges too). MSCHARGED_TWEAK_NIGHTMARE_CPU is bit 31
+and only marks a recording it played (GetNightmareRecordedTweaks,
+src/platform/match_replay.cpp); a replay plays the tweak only with it, so
+replays recorded without these modules keep the original AI. An online
+match's recording never has it. ApplyDifficultySettings traces why the
+tweak is off in a match (GetNightmareOffReason).
+
+diff --git a/include/Game/AI/AiUtil.h b/include/Game/AI/AiUtil.h
+index d3ab032610b8..95adf419f530 100644
+--- a/include/Game/AI/AiUtil.h
++++ b/include/Game/AI/AiUtil.h
+@@ -30,7 +30,15 @@ bool IsPointInCone(const nlVector3& point, const nlVector3& pivot, const nlVecto
+ void MakePerpendicularPlane(const nlVector3& position, const nlVector3& normal, nlVector4& plane, float offset);
+ void MakePerpendicularPlane(const nlVector3& position, unsigned short normalAngle, nlVector4& plane, float offset);
+ #if defined(MSCHARGED_TWEAKS)
++// Port tweak "Nightmare CPU": not online and not in a LAN session (Strikers
++// 101 and the Striker Challenges included); a replay only when its recording
++// played it.
+ bool IsNightmareCpuOn();
++// The tweaks a recording keeps (match_replay.cpp's RefreshRules), with the
++// tweak's bit set when it plays this match, else cleared.
++unsigned int GetNightmareRecordedTweaks(unsigned int nTweaks);
++// Why it is off in this match (online, a LAN session, a replay without it).
++const char* GetNightmareOffReason();
+ // The tweak's state back to its start, at each match's loading
+ // (GameInfoManager::ApplyDifficultySettings): a replay of a match then
+ // decides as the match did, whatever was played before either of them.
+diff --git a/include/mscharged_tweaks.h b/include/mscharged_tweaks.h
+index f2b91792e299..a6cc4b18ee11 100644
+--- a/include/mscharged_tweaks.h
++++ b/include/mscharged_tweaks.h
+@@ -30,6 +30,11 @@ enum
+     MSCHARGED_TWEAK_SECURE_STADIUMS = 13,
+     MSCHARGED_TWEAK_MATCH_POINT = 14,
+     MSCHARGED_TWEAK_OVERRIDE_RETAIL_MENUS = 15,
++    // Port tweak "Nightmare CPU": no switch of the player's (always on with
++    // these game modules); the bit marks a recording whose match it played
++    // (GetNightmareRecordedTweaks), which its replay restores. The last bit,
++    // away from the program's own tweaks.
++    MSCHARGED_TWEAK_NIGHTMARE_CPU = 31,
+ };
+ 
+ bool mscharged_tweak_enabled(int tweak);
+diff --git a/src/Game/AI/AiUtil.cpp b/src/Game/AI/AiUtil.cpp
+index 6cd48c9f8c17..42439975fa10 100644
+--- a/src/Game/AI/AiUtil.cpp
++++ b/src/Game/AI/AiUtil.cpp
+@@ -29,6 +29,7 @@
+ #include "Game/Team.h"
+ #include "NL/nlPrint.h"
+ #include "mscharged_tweaks.h"
++#include "mscharged_replay.h"
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -886,7 +887,36 @@ void MakeRandomDirection2D(nlVector3& direction, float length)
+ bool IsNightmareCpuOn()
+ {
+     GameInfoManager* pInfo = GameInfoManager::Instance();
++    // Always on with these game modules (the program has no switch for it),
++    // also in Strikers 101 and the Striker Challenges; never online or in a
++    // LAN session. A replay plays it only when its recording did: the
++    // recording keeps the tweak's bit (GetNightmareRecordedTweaks), the
++    // replay restores the recorded tweaks, and ResetNightmareMatch starts
++    // both alike. A replay recorded without it (another program's) keeps the
++    // original AI.
++    if (mscharged_tweak_replay_playing() && !mscharged_tweak_enabled(MSCHARGED_TWEAK_NIGHTMARE_CPU))
++    {
++        return false;
++    }
+     int nMode = g_pNetworkSessionBase->GetSessionMode();
++    return !pInfo->IsOnline() && nMode != NET_MODE_LAN && nMode != NET_MODE_ONLINE;
++}
++
++unsigned int GetNightmareRecordedTweaks(unsigned int nTweaks)
++{
++    // Set or cleared: a replay's restored tweaks stay until the program sends
++    // the player's own again.
++    unsigned int nBit = 1u << MSCHARGED_TWEAK_NIGHTMARE_CPU;
++    return IsNightmareCpuOn() ? nTweaks | nBit : nTweaks & ~nBit;
++}
++
++const char* GetNightmareOffReason()
++{
++    if (GameInfoManager::Instance()->IsOnline())
++    {
++        return "online";
++    }
++    return mscharged_tweak_replay_playing() ? "a replay recorded without it" : "a LAN session";
+ }
+ 
+ bool IsNightmareTeam(cTeam* pTeam)
+diff --git a/src/Game/GameInfo.cpp b/src/Game/GameInfo.cpp
+index 81ce5ae7ca62..3cebe2a335de 100644
+--- a/src/Game/GameInfo.cpp
++++ b/src/Game/GameInfo.cpp
+@@ -578,6 +578,7 @@ void GameInfoManager::ApplyDifficultySettings()
+             }
+         }
+     }
++    else
+     {
+     }
+ #endif

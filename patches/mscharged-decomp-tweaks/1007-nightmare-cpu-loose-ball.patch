@@ -1,0 +1,349 @@
+Subject: Nightmare CPU: the loose ball
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+The pilot (1001) without the ball decides what to do with a loose ball he
+can touch (no owner, not his own team's pass), before the script runs
+(FielderDesireMachine::Update): a one-timer (InitActionLooseBallShot, aimed
+as the Shoot), a one-touch pass (InitActionLooseBallPass) or, with the ball
+on the ground, running into it. The script's own loose ball shot and pass
+are not taken for him, nor for a teammate while a pilot state holds the
+loose ball.
+
+diff --git a/include/Game/AI/Pilot.h b/include/Game/AI/Pilot.h
+index b20d6a0e5c09..64aa4efaf139 100644
+--- a/include/Game/AI/Pilot.h
++++ b/include/Game/AI/Pilot.h
+@@ -182,6 +182,17 @@ float GetPilotKeepValue(cFielder* pFielder);
+ void StartPilotReceive(cFielder* pFielder);
+ bool IgnorePilotScriptReceive(cFielder* pFielder, int nDesire);
+ bool RunPilotReceive(cFielder* pFielder, DesireReceivePass* pReceive, float fDeltaT, DesireUpdate* pUpdate);
++// The loose ball (DesireRunToNet.cpp): whether the pilot decides himself
++// what he does with a loose ball he reaches (the script's loose ball pass and
++// shot not taken for him); each tick before the script (FielderDesireMachine)
++// his choice once he can touch it: a one-timer, a one-touch pass, or taking
++// it (running into it on the ground).
++bool IsPilotLooseBall(cFielder* pFielder);
++// A teammate of the pilot while a pilot state holds the loose ball (the
++// trick's chip): his script does not play it (DesireInterceptBall,
++// DesirePass, DesireShoot).
++bool IsPilotTeamLooseBall(cFielder* pFielder);
++void RunPilotLooseBall(cFielder* pFielder);
+ #endif // MSCHARGED_TWEAKS
+ 
+ #endif // GAME_AI_PILOT_H
+diff --git a/src/Game/AI/DesireInterceptBall.cpp b/src/Game/AI/DesireInterceptBall.cpp
+index 74c1f0fad388..a3b6c9d260ef 100644
+--- a/src/Game/AI/DesireInterceptBall.cpp
++++ b/src/Game/AI/DesireInterceptBall.cpp
+@@ -11,6 +11,9 @@
+ #include "Game/Team.h"
+ #include "NL/nlString.h"
+ #include "Game/DebugWriteCache.h"
++#if defined(MSCHARGED_TWEAKS)
++#include "Game/AI/Pilot.h"
++#endif
+ 
+ #include "Game/SharedStaticStorage.h"
+ 
+@@ -31,6 +34,19 @@ bool DesireInterceptBall::Initialize(void* context)
+ 
+ void DesireInterceptBall::Update(DesireUpdate* update, float)
+ {
++#if defined(MSCHARGED_TWEAKS)
++    // Port tweak "Nightmare CPU": the pilot decides a loose ball himself
++    // (Pilot.h); the script's loose ball shot and pass are not taken, nor by
++    // a teammate while a pilot state holds the ball (the trick's chip).
++    if (update->mData.i == DESIRE_CHANGE && (IsPilotLooseBall(m_pFielder) || IsPilotTeamLooseBall(m_pFielder)))
++    {
++        int nDesire = update->ExtraData.Get(8)->mData.i;
++        if (nDesire == FIELDER_DESIRE_SHOOT || nDesire == FIELDER_DESIRE_PASS)
++        {
++            *update = 0;
++        }
++    }
++#endif
+     if (update->mData.i == DESIRE_CHANGE)
+     {
+         switch (update->ExtraData.Get(8)->mData.i)
+diff --git a/src/Game/AI/DesirePass.cpp b/src/Game/AI/DesirePass.cpp
+index 53b8fcb39e55..e9ef89f6ee9b 100644
+--- a/src/Game/AI/DesirePass.cpp
++++ b/src/Game/AI/DesirePass.cpp
+@@ -19,6 +19,9 @@
+ #if defined(MSCHARGED_NATIVE)
+ // Retail emits these inline calls out of line in Fielder.cpp.
+ #include "Game/AI/FuzzyRuntimeCall.h"
++#if defined(MSCHARGED_TWEAKS)
++#include "Game/AI/Pilot.h"
++#endif
+ #endif
+ 
+ static bool sDebugPassSpaceSearch;
+@@ -187,6 +190,14 @@ bool DesirePass::Initialize(void* context)
+         m_pFielder->InitActionPass(
+             mpPassTarget, mbVolleyPass, 0, false);
+     }
++#if defined(MSCHARGED_TWEAKS)
++    // Port tweak "Nightmare CPU": the pilot decides a loose ball himself
++    // (Pilot.h); a teammate leaves the ball a pilot state holds alone.
++    else if (IsPilotLooseBall(m_pFielder) || IsPilotTeamLooseBall(m_pFielder))
++    {
++        result = false;
++    }
++#endif
+     else if (m_pFielder->CanContactLooseBall(false))
+     {
+         m_pFielder->InitActionLooseBallPass(
+diff --git a/src/Game/AI/DesireRunToNet.cpp b/src/Game/AI/DesireRunToNet.cpp
+index e666d4e89794..9edf46e7e1df 100644
+--- a/src/Game/AI/DesireRunToNet.cpp
++++ b/src/Game/AI/DesireRunToNet.cpp
+@@ -8003,4 +8003,215 @@ void DesirePilot::Update(DesireUpdate* update, float fDeltaT)
+     }
+     nChange = -1;
+ }
++
++// Port tweak "Nightmare CPU", the loose ball (Pilot.h): the pilot without the
++// ball, the ball loose (no owner; not a pass of his own team), not held by a
++// pilot state (the Trick's chip, the backslide), decides himself what he does
++// once he can touch it (cFielder::CanContactLooseBall, as the script's loose
++// ball pass and shot need): each tick of that the best of
++// - a one-timer (InitActionLooseBallShot): EvShot as a one-timer with the
++//   charge it leaves with, aimed at ChoosePilotShotAim's side, kept by his
++//   first hit after he touches the ball (FindPilotLooseBallTouch;
++//   sEvKeepFrom to sEvKeepTo), else lost there;
++// - a one-touch pass (InitActionLooseBallPass): the best pass from the touch
++//   (ChoosePilotPass, leaving sLooseBallPassDelay after the touch; from a volley when
++//   the ball is above sLooseBallGroundHeight);
++// - taking it (the ball at the touch below sLooseBallGroundHeight): he runs
++//   into it as he goes (no reception end lag): EvPilotReception there.
++// The script's loose ball pass and shot are not taken for him meanwhile
++// (IsPilotLooseBall: DesireInterceptBall, DesirePass, DesireShoot). Traced
++// once per touch: the choice, its EV, the others (the detail log: each
++// option's parts).
++static float sLooseBallPassDelay = 0.1f;
++// He touches it (FindPilotLooseBallTouch) where the ball's predicted way
++// first comes within his reach, as cFielder::CanContactLooseBall checks it
++// (1.25 to 3 x his scale by how far it lies from his running direction),
++// looking up to sLooseBallLook ahead; not before sLooseBallContactTime
++// (the contact animations' contact, [I]). (nm103 took the ball where it was
++// in 0.1 s: a ball 8 away flying at him was judged from there; nm102 the
++// team's ball-in time, 1.18 s for a lob passing over him.)
++static float sLooseBallContactTime = 0.1f;
++static float sLooseBallLook = 1.0f;
++static float sLooseBallGroundHeight = 0.5f;
++
++static void FindPilotLooseBallTouch(cFielder* pFielder, nlVector3* pTouch, float* pTime)
++{
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    *pTouch = g_pBall->m_v3Position;
++    *pTime = sLooseBallContactTime;
++    for (float fTime = 0.0f; fTime <= sLooseBallLook; fTime += fTick)
++    {
++        nlVector3 v3Ball;
++        PredictBallPosition(g_pBall, &v3Ball, fTime);
++        float fDX = v3Ball.x - v3Position.x;
++        float fDY = v3Ball.y - v3Position.y;
++        int nDelta = (s16)(unsigned short)(nlATan2Angle(fDY, fDX) - pFielder->m_DetChar.m_aActualMovementDirection);
++        nDelta = nDelta < 0 ? -nDelta : nDelta;
++        float fReach = InterpolateRangeClamped(1.25f, 3.0f, 32768.0f, 0.0f, (float)nDelta)
++            * pFielder->m_DetChar.m_fPlayerScale;
++        if (fDX * fDX + fDY * fDY <= fReach * fReach)
++        {
++            *pTouch = v3Ball;
++            *pTime = fTime > sLooseBallContactTime ? fTime : sLooseBallContactTime;
++            return;
++        }
++    }
++}
++
++struct PilotLooseBall
++{
++    int nFielder;
++    int nFrame;
++    int eLogged;
++};
++static PilotLooseBall sPilotLooseBall[2] = { { -1, -1, -1 }, { -1, -1, -1 } };
++
++bool IsPilotLooseBall(cFielder* pFielder)
++{
++    if (!IsNightmareCpu(pFielder) || !g_pGame->IsGameplayOrOvertime() || g_pBall->m_pOwner != NULL
++        || pFielder->m_pBall != NULL || !IsNightmarePilot(pFielder) || HasPilotControl(pFielder))
++    {
++        return false;
++    }
++    if (g_pBall->HasActivePassTarget() && g_pBall->GetPassTarget()->m_pTeam == pFielder->m_pTeam)
++    {
++        return false;
++    }
++    ScriptMachine* pMachine = pFielder->m_pAIContext->mScriptMachine;
++    return !IsConcurrentStateActive(pMachine, FIELDER_DESIRE_SUPER_POWER)
++        && !IsConcurrentStateActive(pMachine, FIELDER_DESIRE_STAR);
++}
++
++bool IsPilotTeamLooseBall(cFielder* pFielder)
++{
++    if (!IsNightmareCpu(pFielder) || !g_pGame->IsGameplayOrOvertime() || g_pBall->m_pOwner != NULL)
++    {
++        return false;
++    }
++    cPlayer* pHolder = GetPilotLooseBallHolder(pFielder->m_pTeam);
++    return pHolder != NULL && pHolder != pFielder;
++}
++
++void RunPilotLooseBall(cFielder* pFielder)
++{
++    if (!IsPilotLooseBall(pFielder))
++    {
++        return;
++    }
++    int nSide = pFielder->m_pTeam->m_nSide & 1;
++    PilotLooseBall& memory = sPilotLooseBall[nSide];
++    int nFrame = GetFixedUpdateTask()->GetFrame();
++    int nAction = pFielder->m_eActionState;
++    if (!pFielder->CanContactLooseBall(false)
++        || (nAction != ACTION_RUNNING && nAction != ACTION_NEED_ACTION && nAction != ACTION_IDLE_TURN))
++    {
++        return;
++    }
++    NightmareTime time(NM_TIME_RECEIVE);
++    BeginPilotEpoch();
++    // A new touch: not the same fielder on the tick before.
++    int nIndex = GetPilotFielderIndex(pFielder);
++    if (memory.nFielder != nIndex || nFrame != memory.nFrame + 1)
++    {
++        memory.eLogged = -1;
++    }
++    memory.nFielder = nIndex;
++    memory.nFrame = nFrame;
++    nlVector3 v3Ball;
++    nlVector3 v3Touch;
++    float fReach;
++    FindPilotLooseBallTouch(pFielder, &v3Touch, &fReach);
++    nlVec3Set(v3Ball, v3Touch.x, v3Touch.y, 0.0f);
++    bool bGround = v3Touch.z < sLooseBallGroundHeight;
++    float fCharge = GetBallChargeValue(g_pBall, 0);
++    CarrierHit hit;
++    char szHit[120];
++    szHit[0] = '\0';
++    float fHit = GetCarrierEarliestHit(pFielder, v3Ball, v3Zero, true, NULL, 0, &hit, szHit, sizeof(szHit));
++    float fFree = fHit >= 90.0f ? 99.0f : fHit - fReach;
++    // The one-timer.
++    char szAim[160];
++    float fAim = ChoosePilotShotAim(pFielder, szAim, sizeof(szAim));
++    PilotShotParts parts;
++    float fShot = GetPilotShotParts(pFielder, v3Ball, CapBallCharge(fCharge + GetShotChargeGain(pFielder)), true, 0.0f,
++        fAim, &parts);
++    // A lob too (InitActionLooseBallShot sets the chip flag before the
++    // contact's score), at the sure half when the sure part made the shot.
++    fAim = GetPilotShotPartsAim(parts, fAim);
++    char szShot[700];
++    DescribePilotShot(parts, fShot, szShot, sizeof(szShot));
++    float fShotKeep = fFree >= 90.0f ? 1.0f : EvRamp(fFree, sEvKeepFrom, sEvKeepTo);
++    float fOneTimer = fShotKeep * fShot - (1.0f - fShotKeep) * EvRisk(pFielder, v3Ball);
++    // The one-touch pass.
++    static PilotPassPick sPick[2];
++    PilotPassPick& pick = sPick[nSide];
++    bool bPass = ChoosePilotPass(pFielder, v3Ball, fReach + sLooseBallPassDelay, !bGround, &pick);
++    float fPass = bPass ? pick.fEv : -99.0f;
++    // Taking it.
++    char szTake[300];
++    szTake[0] = '\0';
++    float fTake = bGround ? EvPilotReception(pFielder, v3Ball, fCharge, fReach, fFree, v3Ball, fFree, szTake,
++                                sizeof(szTake))
++                          : -99.0f;
++    int eBest = 2;
++    float fBest = fTake;
++    if (fOneTimer > fBest)
++    {
++        eBest = 0;
++        fBest = fOneTimer;
++    }
++    // The one-touch pass wins a tie (from nm122; before the one-timer, checked
++    // first, did: both often at the least risk, the ball lost either way).
++    if (bPass && fPass >= fBest)
++    {
++        eBest = 1;
++        fBest = fPass;
++    }
++    static const char* sNames[] = { "a one-timer", "a one-touch pass", "takes it" };
++
++    bool bStarted = eBest == 2;
++    if (eBest == 0)
++    {
++        SetPilotShotAim(pFielder, fAim);
++        pFielder->InitActionLooseBallShot(parts.bLob);
++        bStarted = pFielder->m_eActionState == ACTION_LOOSE_BALL_SHOT;
++        if (!bStarted)
++        {
++            SetPilotShotAim(pFielder, 0.0f);
++        }
++    }
++    else if (eBest == 1)
++    {
++        pFielder->InitActionLooseBallPass((cFielder*)pick.pTarget, pick.bLob);
++        bStarted = pFielder->m_eActionState == ACTION_LOOSE_BALL_PASS;
++    }
++    // Traced once per touch and choice (a failed start each time it fails).
++    int eLog = bStarted ? eBest : 3 + eBest;
++    if (eLog == memory.eLogged)
++    {
++        return;
++    }
++    memory.eLogged = eLog;
++    char szTakeEv[48];
++    if (bGround)
++    {
++        snprintf(szTakeEv, sizeof(szTakeEv), "%+.3f", fTake);
++    }
++    else
++    {
++        snprintf(szTakeEv, sizeof(szTakeEv), "not possible (in the air)");
++    }
++    static char szDetail[2][6500];
++    snprintf(szDetail[nSide], sizeof(szDetail[0]), "loose ball options: one-timer %+.3f [keep %.2f x %+.3f: %s; %s]; "
++        "one-touch pass %+.3f [%s]; take it %s [%s]; passes: %s", fOneTimer, fShotKeep, fShot, szShot, szAim, fPass,
++        bPass ? pick.szWhy : "no teammate rated", szTakeEv, bGround ? szTake : "the ball is not on the ground",
++        bPass ? pick.szAll : "-");
++    CarrierLogDetail(szDetail[nSide], "%s: loose ball: %s%s: EV %+.3f; the touch at (%.1f, %.1f, height %.1f), reached in "
++        "%.2f s, his first hit %.2f s after that (%s), charge %.1f; one-timer %+.3f, one-touch pass %+.3f, take it %s",
++        GetCarrierLabel(pFielder), eBest == 0 && parts.bLob ? "a lob one-timer" : sNames[eBest],
++        bStarted ? "" : " (did not start)", fBest, v3Touch.x, v3Touch.y,
++        v3Touch.z, fReach, fFree < 9.0f ? fFree : 9.0f,
++        szHit[0] != '\0' ? szHit : "none", fCharge, fOneTimer, fPass, szTakeEv);
++}
+ #endif
+diff --git a/src/Game/AI/DesireShoot.cpp b/src/Game/AI/DesireShoot.cpp
+index 8c386f9c0b7c..d8d3760e95f2 100644
+--- a/src/Game/AI/DesireShoot.cpp
++++ b/src/Game/AI/DesireShoot.cpp
+@@ -181,6 +181,14 @@ bool DesireShoot::Initialize(void* context)
+     {
+         m_pFielder->InitActionShot(mbLobShot, false);
+     }
++#if defined(MSCHARGED_TWEAKS)
++    // Port tweak "Nightmare CPU": the pilot decides a loose ball himself
++    // (Pilot.h); a teammate leaves the ball a pilot state holds alone.
++    else if (IsPilotLooseBall(m_pFielder) || IsPilotTeamLooseBall(m_pFielder))
++    {
++        result = false;
++    }
++#endif
+     else if (m_pFielder->CanContactLooseBall(false))
+     {
+         m_pFielder->InitActionLooseBallShot(mbLobShot);
+diff --git a/src/Game/AI/FielderDesireMachine.cpp b/src/Game/AI/FielderDesireMachine.cpp
+index ee0687e83fbf..ad8c61d72df8 100644
+--- a/src/Game/AI/FielderDesireMachine.cpp
++++ b/src/Game/AI/FielderDesireMachine.cpp
+@@ -277,6 +277,9 @@ void FielderDesireMachine::Update(float deltaTime)
+     LogCarrierAction(GetFielder());
+ #endif
+ #if defined(MSCHARGED_TWEAKS)
++    // Port tweak "Nightmare CPU": the pilot reaching a loose ball decides
++    // himself (Pilot.h: a one-timer, a one-touch pass or taking it).
++    RunPilotLooseBall(GetFielder());
+     // Port tweak "Nightmare CPU": the pilot with the ball takes over from a
+     // desire the script chose (Pilot.h); its states end once it lost control.
+     if (TrackPilot(GetFielder()))

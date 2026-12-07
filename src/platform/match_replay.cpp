@@ -71,6 +71,9 @@ extern "C" void mscharged_competitive_replay(bool replaying, unsigned int tweaks
 extern "C" bool mscharged_competitive_game_start(int* scores, float* seconds);
 extern "C" void mscharged_competitive_game_resume(const int* scores, float seconds);
 extern "C" bool mscharged_competitive_ruled_game(void);
+// Nightmare CPU fork: the tweaks with the Nightmare CPU's bit set when it
+// plays this match, else cleared (the game's AiUtil.cpp, patch 1009).
+unsigned int GetNightmareRecordedTweaks(unsigned int nTweaks);
 
 namespace
 {
@@ -89,7 +92,10 @@ constexpr unsigned kViewerTweaks = (1u << MSCHARGED_TWEAK_SKIP_INTRO) | (1u << M
 constexpr unsigned kOffOnline = (1u << MSCHARGED_TWEAK_NO_MEGA_STRIKES) | (1u << MSCHARGED_TWEAK_UNLOCK_ALL)
     | (1u << MSCHARGED_TWEAK_CPU_VS_CPU) | (1u << MSCHARGED_TWEAK_FAST_TERRAIN) | (1u << MSCHARGED_TWEAK_MIRROR_MATCH)
     | (1u << MSCHARGED_TWEAK_THUNDER_ISLAND_WALLS) | (1u << MSCHARGED_TWEAK_SUPER_TEAM)
-    | (1u << MSCHARGED_TWEAK_SECURE_STADIUMS);
+    | (1u << MSCHARGED_TWEAK_SECURE_STADIUMS)
+    // Nightmare CPU fork: Nightmare CPU is off online too (its gate), so a
+    // replay of an online match plays without it (patches 1008, 1009).
+    | (1u << MSCHARGED_TWEAK_NIGHTMARE_CPU);
 constexpr unsigned kOnOnline = 1u << MSCHARGED_TWEAK_FAIR_BALL_CONTESTS;
 // A recording shorter than a second (a match left at once) is not kept.
 constexpr std::uint32_t kShortestSteps = 50;
@@ -761,7 +767,8 @@ void RefreshRules(Setup& setup)
     setup.cheats[2] = cheats->mPlayerCheat;
     setup.mode = info->mCurrentMode;
     setup.training = g_bTrainingMatch ? 1 : 0;
-    setup.tweaks = mscharged::platform::EnabledTweaks();
+    // Nightmare CPU fork: with its bit when it plays the match (patch 1009).
+    setup.tweaks = GetNightmareRecordedTweaks(mscharged::platform::EnabledTweaks());
     setup.online = info->IsOnline() ? 1 : 0;
     if (setup.online)
         setup.tweaks = mscharged_competitive_ruled_game() ? setup.tweaks & ~(kOffOnline | kOnOnline)

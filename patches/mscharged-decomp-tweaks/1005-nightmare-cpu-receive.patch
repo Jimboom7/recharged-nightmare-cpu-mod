@@ -1,0 +1,1281 @@
+Subject: Nightmare CPU: the pilot's reception
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+A pass to the pilot (1001) is its new Receive state (Pilot.h). The game's
+DesireReceivePass still runs the reception itself (approach, jump, contact
+animation); for the pilot the script's one-timer, one-touch pass and hit
+are ignored. At the first decision and again at the last moment before the
+contact the chooser (1003) judges the reception, a one-timer (with the sure
+shot and the lob), a one-touch pass and, for a ground pass, the backslide
+(1002), and the best one is done. Once the ball is his, the Dribble judges
+every action with the ball.
+
+diff --git a/include/Game/AI/DesireReceivePass.h b/include/Game/AI/DesireReceivePass.h
+index 28433da5dd19..75f4651ca6a2 100644
+--- a/include/Game/AI/DesireReceivePass.h
++++ b/include/Game/AI/DesireReceivePass.h
+@@ -55,6 +55,27 @@ public:
+         return mEstimated.v3AnimStartPos;
+     }
+ 
++#if defined(MSCHARGED_TWEAKS)
++    // Port tweak "Nightmare CPU": what the pilot's Receive state (Pilot.h)
++    // reads of the reception and asks of it.
++    bool CanPilotRequestOneTouch();
++    bool HasPilotOneTouch() const { return mbOneTouchShot || mbOneTouchPass; }
++    bool IsPilotRunningReceive();
++    const nlVector3& GetBallContactPosition() const { return mEstimated.v3BallContactPos; }
++    // The lead spot the pass was aimed at (the desire's parameter 14).
++    const nlVector3& GetPassIntercept() const { return mv3PassIntercept; }
++    // The contact animation and its contact time (normalised).
++    int GetContactAnim() const { return mEstimated.nReceivePassAnim; }
++    float GetContactAnimTime() const { return mEstimated.fReceivePassAnimTime; }
++    // The time until the contact animation starts (the backslide's last
++    // chance is before it).
++    float GetAnimStartTime() const { return mEstimated.fAnimStartTime; }
++    // A one-touch pass leaves at the contact itself (Update,
++    // RECEIVE_PASS_ANIMATION: DoRegularPassing on the pickup), else through
++    // a pass action (InitActionPass, its release).
++    bool IsPilotPassAtContact() const { return (meReceiveAnimType & 4) != 0; }
++#endif
++
+ private:
+     struct Estimated
+     {
+diff --git a/include/Game/AI/Pilot.h b/include/Game/AI/Pilot.h
+index 0d3cb05456bf..b20d6a0e5c09 100644
+--- a/include/Game/AI/Pilot.h
++++ b/include/Game/AI/Pilot.h
+@@ -19,6 +19,7 @@
+ class cFielder;
+ class cPlayer;
+ class cTeam;
++class DesireReceivePass;
+ 
+ enum ePilotState
+ {
+@@ -32,6 +33,10 @@ enum ePilotState
+     PILOT_TRICK,
+     // Port tweak "Nightmare CPU", Serve it Up (DesireSelfPass.h).
+     PILOT_SERVE_IT_UP,
++    // Port tweak "Nightmare CPU", Receive: a pass comes to the pilot, and the
++    // slide toward it (DesireBackslide.h).
++    PILOT_RECEIVE,
++    PILOT_BACKSLIDE,
+     PILOT_STATE_END,
+ };
+ 
+@@ -169,6 +174,14 @@ float GetPilotSpotHitTime(cFielder* pFielder, const nlVector3& v3Spot, float fRe
+ // first hit running on, no answers; DesireRunToNet.cpp): the Self Pass chip's
+ // check.
+ float GetPilotKeepValue(cFielder* pFielder);
++// Receive (DesireRunToNet.cpp), from DesireReceivePass: a new pass to
++// pFielder (Initialize); whether the script's change to nDesire is ignored
++// (the pilot's reception, until its animation ends); every tick of the
++// pilot's reception the chooser (a one-timer, the backslide or a one-touch
++// pass), true when it set *pUpdate.
++void StartPilotReceive(cFielder* pFielder);
++bool IgnorePilotScriptReceive(cFielder* pFielder, int nDesire);
++bool RunPilotReceive(cFielder* pFielder, DesireReceivePass* pReceive, float fDeltaT, DesireUpdate* pUpdate);
+ #endif // MSCHARGED_TWEAKS
+ 
+ #endif // GAME_AI_PILOT_H
+diff --git a/include/Game/AI/PilotValue.h b/include/Game/AI/PilotValue.h
+index 479637b60352..8c13e813d4aa 100644
+--- a/include/Game/AI/PilotValue.h
++++ b/include/Game/AI/PilotValue.h
+@@ -41,6 +41,11 @@ enum ePilotAction
+     // the tricks.
+     PILOT_ACTION_SELF_PASS,
+     PILOT_ACTION_SERVE_IT_UP,
++    // Port tweak "Nightmare CPU", Receive (a pass to the pilot; the Shoot and
++    // the Pass give its one-timer and one-touch pass): the reception, the
++    // backslide.
++    PILOT_ACTION_RECEIVE,
++    PILOT_ACTION_BACKSLIDE,
+     PILOT_ACTION_COUNT,
+ };
+ 
+diff --git a/src/Game/AI/DesireReceivePass.cpp b/src/Game/AI/DesireReceivePass.cpp
+index 100541320021..6b78cdbf03aa 100644
+--- a/src/Game/AI/DesireReceivePass.cpp
++++ b/src/Game/AI/DesireReceivePass.cpp
+@@ -42,6 +42,9 @@
+ 
+ #include <math.h>
+ #include "Game/CharacterTriggers.h"
++#if defined(MSCHARGED_TWEAKS)
++#include "Game/AI/Pilot.h"
++#endif
+ 
+ static const LooseBallContactAnimInfo sReceiveContactAnims[5] = {
+     { 0x29, 3.0f, 0x0000, 0xFFFF },
+@@ -169,6 +172,9 @@ DesireReceivePass::DesireReceivePass()
+ bool DesireReceivePass::Initialize(void* context)
+ {
+     Desire::Initialize(context);
++#if defined(MSCHARGED_TWEAKS)
++    StartPilotReceive(m_pFielder);
++#endif
+ 
+     DesireSteering* desire = (DesireSteering*)GetFielderDesire(
+         m_pFielder, FIELDER_DESIRE_STEERING);
+@@ -237,6 +243,15 @@ bool DesireReceivePass::Initialize(void* context)
+ 
+ void DesireReceivePass::Update(DesireUpdate* update, float fDeltaT)
+ {
++#if defined(MSCHARGED_TWEAKS)
++    // Port tweak "Nightmare CPU": the pilot's Receive state (Pilot.h) decides
++    // its reception; the script's one-touch shot or pass and its hit are
++    // ignored.
++    if (update->AsInt() == 3 && IgnorePilotScriptReceive(m_pFielder, update->GetParameter(8)->AsInt()))
++    {
++        *update = 0;
++    }
++#endif
+     if (update->AsInt() == 3)
+     {
+         bool bUnhandled = false;
+@@ -287,6 +302,15 @@ void DesireReceivePass::Update(DesireUpdate* update, float fDeltaT)
+         return;
+     }
+ 
++#if defined(MSCHARGED_TWEAKS)
++    // Port tweak "Nightmare CPU": the pilot's Receive state chooses a one-timer,
++    // the backslide or a one-touch pass; true when it changed the desire.
++    if (RunPilotReceive(m_pFielder, this, fDeltaT, update))
++    {
++        return;
++    }
++#endif
++
+     if (g_pBall->GetPassTarget() == m_pFielder
+         && g_pBall->GetPassProgress() > g_fOneTimerMinPassProgress
+         && AIsgn(g_pBall->GetPassIntercept().x)
+@@ -1509,3 +1533,15 @@ void DesireReceivePass::ExecutePass(cPlayer* pPasser, bool bVolleyPass, bool bFi
+         CancelBallShot(g_pBall, false);
+     }
+ }
++
++#if defined(MSCHARGED_TWEAKS)
++bool DesireReceivePass::CanPilotRequestOneTouch()
++{
++    return CanRequestOneTouch();
++}
++
++bool DesireReceivePass::IsPilotRunningReceive()
++{
++    return IsRunningReceive();
++}
++#endif
+diff --git a/src/Game/AI/DesireRunToNet.cpp b/src/Game/AI/DesireRunToNet.cpp
+index a1ebf33ccdb1..810e1bde9bd5 100644
+--- a/src/Game/AI/DesireRunToNet.cpp
++++ b/src/Game/AI/DesireRunToNet.cpp
+@@ -15,6 +15,8 @@
+ #include "Game/AI/AIContext.h"
+ #include "Game/AI/AiUtil.h"
+ #include "Game/AI/AvoidableObject.h"
++#include "Game/AI/DesireBackslide.h"
++#include "Game/AI/DesireReceivePass.h"
+ #include "Game/AI/DesireSelfPass.h"
+ #include "Game/AI/DesireSteering.h"
+ #include "Game/AI/DesireUpdate.inl"
+@@ -40,6 +42,7 @@
+ #include "Game/Net.h"
+ #include "Game/Physics/PhysicsObject.h"
+ #include "Game/Physics/PhysicsAIBall.h"
++#include "Game/SAnim.h"
+ #include "Game/SAnim/pnSAnimController.h"
+ #include "Game/Team.h"
+ #include "Game/Terrain.h"
+@@ -2536,6 +2539,14 @@ extern float gMaxPlaymakerPassCharge;
+ extern float gMaxBallChargeScale;
+ 
+ // 2 strong, 1 medium, 0 weak.
++static int GetCarrierShooter(cFielder* pFielder);
++
++// Port tweak "Nightmare CPU", Receive: the point in the opponents' half.
++static bool IsInCarrierOpponentsHalf(cFielder* pFielder, const nlVector3& v3Point)
++{
++    return v3Point.x * pFielder->m_pTeam->GetOtherNet()->m_v3NetLocation.x > 0.0f;
++}
++
+ static int GetCarrierShooter(cFielder* pFielder)
+ {
+     float fShooting = pFielder->GetTweaks()->fShooting;
+@@ -4611,6 +4622,13 @@ static bool GetPilotStandThreat(cFielder* pFielder, bool bGoalieRush, PilotThrea
+ 
+ // The evaluators of the actions with the ball (PilotValue.h).
+ 
++// Port tweak "Nightmare CPU", Receive: the one-timer and the one-touch pass
++// (the Shoot and the Pass at a reception; below).
++static bool IsPilotOneTimerPossible(const PilotSituation& s, const char** ppWhyNot);
++static void EvalPilotOneTimer(const PilotSituation& s, PilotOption* pOption);
++static bool IsPilotOneTouchPassPossible(const PilotSituation& s, const char** ppWhyNot);
++static void EvalPilotOneTouchPass(const PilotSituation& s, PilotOption* pOption);
++
+ // Pass (EvalPass): every teammate who can take a pass, ground (and a lob when
+ // the ground pass could be intercepted or he is a strong shooter;
+ // RatePilotPasses), rated every sEvPassRecheckTicks (a tick more per level
+@@ -4625,6 +4643,10 @@ public:
+ 
+     virtual bool IsPossible(const PilotSituation& s, const char** ppWhyNot)
+     {
++        if (s.pReceive != NULL)
++        {
++            return IsPilotOneTouchPassPossible(s, ppWhyNot);
++        }
+         cFielder* pFielder = s.pFielder;
+         int nAction = pFielder->m_eActionState;
+         if (pFielder->m_pBall == NULL
+@@ -4646,6 +4668,11 @@ public:
+ 
+     virtual void Evaluate(const PilotSituation& s, PilotOption* pOption)
+     {
++        if (s.pReceive != NULL)
++        {
++            EvalPilotOneTouchPass(s, pOption);
++            return;
++        }
+         cFielder* pFielder = s.pFielder;
+         PilotPassCache& cache = sPilotPassCache[pFielder->m_pTeam->m_nSide & 1];
+         int nSince = s.nFrame - cache.nFrame;
+@@ -4674,6 +4701,7 @@ public:
+     {
+         cFielder* pFielder = s.pFielder;
+         PilotPassCache& cache = sPilotPassCache[pFielder->m_pTeam->m_nSide & 1];
++        if (s.pReceive != NULL || cache.nFrame == s.nFrame)
+         {
+             return true;
+         }
+@@ -4885,6 +4913,10 @@ public:
+ 
+     virtual bool IsPossible(const PilotSituation& s, const char** ppWhyNot)
+     {
++        if (s.pReceive != NULL)
++        {
++            return IsPilotOneTimerPossible(s, ppWhyNot);
++        }
+         cFielder* pFielder = s.pFielder;
+         int nAction = pFielder->m_eActionState;
+         if (pFielder->m_pBall == NULL
+@@ -4903,6 +4935,11 @@ public:
+ 
+     virtual void Evaluate(const PilotSituation& s, PilotOption* pOption)
+     {
++        if (s.pReceive != NULL)
++        {
++            EvalPilotOneTimer(s, pOption);
++            return;
++        }
+         cFielder* pFielder = s.pFielder;
+         char szAim[160];
+         float fAim = ChoosePilotShotAim(pFielder, szAim, sizeof(szAim));
+@@ -5443,11 +5480,432 @@ public:
+ };
+ 
+ static PilotPassEvaluator sPilotPassEvaluator;
++// Port tweak "Nightmare CPU", Receive: a pass comes to the pilot (the Receive
++// state; DesireReceivePass runs the reception). Every tick until the contact
++// the chooser weighs the reception (EvalReceive) against a one-timer (the
++// Shoot), the backslide (a ground pass, before the reception animation) and,
++// in the last tick before the contact, a one-touch pass (the Pass). The view
++// of the contact (ReceiveView, once a tick): where and when, the end lag
++// after it (GetReceiveLag) and the first hit on him standing at the contact
++// spot (GetCarrierEarliestHit, items too). A one-touch pass is decided
++// within sReceivePassLastTicks ticks of the contact (the receiver's motion
++// and the opponents then nearest to the kick's). Until the contact
++// animation is known: after the contact a ground reception sReceiveGroundLag,
++// a lob sReceiveLobLag.
++static float sReceivePassLastTicks = 1.5f;
++static float sReceiveGroundLag = 0.3f;
++static float sReceiveLobLag = 0.4f;
++
++// The pilot's reception under way (the ball passed to it, its RECEIVE_PASS
++// running), or NULL.
++static DesireReceivePass* GetPilotReception(cFielder* pFielder)
++{
++    if (g_pBall->m_pOwner != NULL || !g_pBall->HasActivePassTarget() || g_pBall->GetPassTarget() != pFielder
++        || pFielder->GetDesireState() != FIELDER_DESIRE_RECEIVE_PASS)
++    {
++        return NULL;
++    }
++    return (DesireReceivePass*)GetFielderDesire(pFielder, FIELDER_DESIRE_RECEIVE_PASS);
++}
++
++// When the receiver can act again after the contact (the end lag): a
++// standing ground reception runs on with the ball on the next tick, a
++// running one once its animation is within half of ANIM_RUN_WB's blend of
++// its end, a lob once within half of ANIM_WINDUP_WB's (DesireReceivePass::
++// Update, ActionReceivePass), at the animation's playback speed. *pKind:
++// 2 the contact animation runs (exact), 1 it is chosen but not running yet
++// (at speed 1), 0 none known (the approximation).
++static float GetReceiveLag(cFielder* pFielder, DesireReceivePass* pReceive, float* pToContact, int* pKind)
++{
++    cPN_SAnimController* pAnim = pFielder->m_pCurrentAnimController;
++    cSAnim* pContactAnim = pReceive->GetContactAnim() > 0
++        ? pFielder->m_pAnimInventory->GetAnim(pReceive->GetContactAnim())
++        : NULL;
++    bool bLob = pReceive->IsVolleyReceive();
++    *pToContact = g_pBall->m_tPassTargetTimer.GetSeconds();
++    bool bRunning = pFielder->m_eActionState == ACTION_RECEIVE_PASS && pAnim != NULL && pContactAnim != NULL
++        && pAnim->m_pSAnim == pContactAnim && pAnim->m_fPlaybackSpeedScale > 0.01f;
++    *pKind = bRunning ? 2 : pContactAnim != NULL ? 1 : 0;
++    if (pContactAnim == NULL)
++    {
++        // Not known yet: a standing ground reception runs on the next tick.
++        return bLob ? sReceiveLobLag
++            : pReceive->IsPilotRunningReceive() ? sReceiveGroundLag
++                                                : FixedUpdateTask::GetPhysicsUpdateTick();
++    }
++    float fSpeed = bRunning ? pAnim->m_fPlaybackSpeedScale : 1.0f;
++    float fDuration = pContactAnim->GetDuration();
++    float fContact = pReceive->GetContactAnimTime();
++    if (bRunning)
++    {
++        float fToContact = (fContact - pAnim->get_fTime()) * fDuration / fSpeed;
++        *pToContact = fToContact > 0.0f ? fToContact : 0.0f;
++    }
++    if (!bLob && !pReceive->IsPilotRunningReceive())
++    {
++        return FixedUpdateTask::GetPhysicsUpdateTick();
++    }
++    float fBlend = 0.5f * pFielder->m_pAnimInventory->GetBlendTime(bLob ? 0x52 : 0x14);
++    float fLag = ((1.0f - fContact) * fDuration - fBlend) / fSpeed;
++    return fLag > 0.0f ? fLag : 0.0f;
++}
++
++struct ReceiveView
++{
++    int nFrame;
++    DesireReceivePass* pReceive;
++    nlVector3 v3Contact;
++    bool bLob;
++    // The reception animation runs (RECEIVE_PASS_ANIMATION).
++    bool bAnimation;
++    float fToContact;
++    float fLag;
++    int nKind;
++    // The first hit on him at the contact spot (from now), who and what.
++    float fFirst;
++    CarrierHit hit;
++    char szFirst[120];
++};
++static ReceiveView sReceiveView[2];
++
++static const ReceiveView& GetReceiveView(const PilotSituation& s)
++{
++    ReceiveView& view = sReceiveView[s.pFielder->m_pTeam->m_nSide & 1];
++    if (view.nFrame == s.nFrame && view.pReceive == s.pReceive)
++    {
++        return view;
++    }
++    view.nFrame = s.nFrame;
++    view.pReceive = s.pReceive;
++    view.v3Contact = s.pReceive->GetBallContactPosition();
++    view.bLob = s.pReceive->IsVolleyReceive();
++    view.bAnimation = s.pReceive->meDesireSubState == RECEIVE_PASS_ANIMATION;
++    view.fLag = GetReceiveLag(s.pFielder, s.pReceive, &view.fToContact, &view.nKind);
++    view.szFirst[0] = '\0';
++    view.fFirst = GetCarrierEarliestHit(s.pFielder, view.v3Contact, v3Zero, true, NULL, 0, &view.hit, view.szFirst,
++        sizeof(view.szFirst));
++    return view;
++}
++
++static const char* GetReceiveLagKind(int nKind)
++{
++    return nKind == 2 ? "its animation" : nKind == 1 ? "its animation, not running yet" : "approximated";
++}
++
++// The first hit at the contact from when he can act again (the contact and
++// its end lag; 99: none).
++static float GetReceiveFree(const ReceiveView& view)
++{
++    return view.fFirst >= 90.0f ? 99.0f : view.fFirst - view.fToContact - view.fLag;
++}
++
++// The last moment of a reception: the reception animation runs and the
++// contact is within sReceivePassLastTicks ticks (the game takes a one-touch
++// request until the ball is held). Then the one-timer, the one-touch pass
++// and the reception are judged and one chosen; before, they are held
++// (ReceiveHold). *ppWhyNot: why not yet.
++static bool IsReceiveLastMoment(const PilotSituation& s, const char** ppWhyNot)
++{
++    static char sszWhy[2][96];
++    const ReceiveView& view = GetReceiveView(s);
++    if (view.bAnimation && view.fToContact <= sReceivePassLastTicks * FixedUpdateTask::GetPhysicsUpdateTick())
++    {
++        return true;
++    }
++    char* szWhy = sszWhy[s.pFielder->m_pTeam->m_nSide & 1];
++    snprintf(szWhy, sizeof(sszWhy[0]), "held until the last moment before the contact (in %.2f s%s)", view.fToContact,
++        view.bAnimation ? "" : ", the reception animation not running yet");
++    *ppWhyNot = szWhy;
++    return false;
++}
++
++// The one-timer (the Shoot at a reception: DesireReceivePass::
++// RequestOneTouchShot, from 10 % of the pass on, CanRequestOneTouch): EvShot
++// of a one-timer at the contact with the charge it leaves with (a pass in
++// flight loses none), aimed at ChoosePilotShotAim's side; only at the last
++// moment (IsReceiveLastMoment).
++static bool IsPilotOneTimerPossible(const PilotSituation& s, const char** ppWhyNot)
++{
++    *ppWhyNot = NULL;
++    if (s.pReceive->HasPilotOneTouch() || !s.pReceive->CanPilotRequestOneTouch())
++    {
++        *ppWhyNot = "one-touch not allowed yet";
++        return false;
++    }
++    return IsReceiveLastMoment(s, ppWhyNot);
++}
++
++static void EvalPilotOneTimer(const PilotSituation& s, PilotOption* pOption)
++{
++    const ReceiveView& view = GetReceiveView(s);
++    char szAim[160];
++    float fAim = ChoosePilotShotAim(s.pFielder, szAim, sizeof(szAim));
++    float fAfter = GetBallChargeAfterShot(s.pFielder);
++    PilotShotParts parts;
++    float fShot = GetPilotShotParts(s.pFielder, view.v3Contact, fAfter, true, 0.0f, fAim, &parts);
++    // A lob one-timer only before the reception animation: InitActionOneTimer
++    // sets the chip flag before the contact's score (CalcOneTimerValue); the
++    // late one (InitActionShot) scores it as a shot, for a human too.
++    bool bLate = s.pReceive->meDesireSubState == RECEIVE_PASS_ANIMATION;
++    if (bLate && parts.bLob)
++    {
++        parts.bLob = false;
++        fShot = parts.fShot;
++    }
++    char szShot[700];
++    DescribePilotShot(parts, fShot, szShot, sizeof(szShot));
++    // Only when he is not hit before the contact (sEvKeepFrom to sEvKeepTo).
++    float fKeep = view.fFirst >= 90.0f ? 1.0f : EvRamp(view.fFirst - view.fToContact, sEvKeepFrom, sEvKeepTo);
++    pOption->eState = PILOT_SHOOT;
++    pOption->fAim = GetPilotShotPartsAim(parts, fAim);
++    pOption->bLob = parts.bLob;
++    pOption->fEv = fKeep * fShot - (1.0f - fKeep) * EvRisk(s.pFielder, view.v3Contact);
++    AddPilotEvTerm(pOption, "keep", fKeep);
++    AddPilotEvTerm(pOption, "charge", parts.fCharge);
++    AddPilotEvTerm(pOption, "range", parts.fRange);
++    AddPilotEvTerm(pOption, "sure", parts.save.fSure);
++    AddPilotEvTerm(pOption, "lob chance", parts.lob.fChance);
++    SetPilotOptionWhy(pOption, "a one-timer on the %s at the contact in %.2f s, leaving with %.1f: keep %.2f (the "
++        "first hit %s) x %s%s; %s", view.bLob ? "lob" : "ground pass", view.fToContact, fAfter, fKeep,
++        view.szFirst[0] != '\0' ? view.szFirst : "none", szShot, bLate ? " (late: no lob)" : "", szAim);
++}
++
++// The one-touch pass (the Pass at a reception): at the last moment
++// (IsReceiveLastMoment), the best pass from the contact (ChoosePilotPass): leaving at the contact itself
++// (requested before the animation, or out of a volley:
++// InitActionOneTouchPassFromVolley kicks at once, the volley speeds), or
++// through a pass action after the pickup (its kick added by the rating).
++static bool IsPilotOneTouchPassPossible(const PilotSituation& s, const char** ppWhyNot)
++{
++    *ppWhyNot = NULL;
++    if (s.pFielder->m_pBall != NULL)
++    {
++        *ppWhyNot = "~he has the ball";
++        return false;
++    }
++    if (s.pReceive->HasPilotOneTouch() || !s.pReceive->CanPilotRequestOneTouch())
++    {
++        *ppWhyNot = "one-touch not allowed yet";
++        return false;
++    }
++    return IsReceiveLastMoment(s, ppWhyNot);
++}
++
++static void EvalPilotOneTouchPass(const PilotSituation& s, PilotOption* pOption)
++{
++    static PilotPassPick sPick[2];
++    PilotPassPick& pick = sPick[s.pFielder->m_pTeam->m_nSide & 1];
++    const ReceiveView& view = GetReceiveView(s);
++    bool bAtContact = s.pReceive->IsPilotPassAtContact();
++    bool bFromVolley = !bAtContact && view.bLob;
++    float fPassDelay = bAtContact ? view.fToContact - sPassKickTime : view.fToContact;
++    if (!ChoosePilotPass(s.pFielder, view.v3Contact, fPassDelay, bFromVolley, &pick))
++    {
++        pOption->bPossible = false;
++        pOption->pNotPossible = "no teammate rated";
++        return;
++    }
++    pOption->eState = PILOT_PASS;
++    pOption->pTarget = pick.pTarget;
++    pOption->bLob = pick.bLob;
++    pOption->fEv = pick.fEv;
++    SetPilotOptionWhy(pOption, "a one-touch pass from the contact in %.2f s (%s): %s", view.fToContact,
++        bAtContact ? "at the contact" : bFromVolley ? "out of the volley" : "a pass action after the pickup", pick.szWhy);
++    PilotDetail(s.pFielder, "one-touch passes from the contact: %s", pick.szAll);
++}
++
++// The reception's hold: at its first decision the reception, a one-timer and
++// a one-touch pass are judged and the best of them held as the Receive's EV
++// until the last moment; meanwhile only the backslide is judged (each tick
++// of its window), against that held value. Reset for each new pass
++// (StartPilotReceive).
++struct ReceiveHold
++{
++    DesireReceivePass* pReceive;
++    int nFrame;
++    float fEv;
++    char szWhy[700];
++    // The tick the reception was judged anew (its first decision, the last
++    // moment) and whether it was the last moment (the line, RunPilotReceive).
++    int nJudged;
++    bool bLast;
++};
++static ReceiveHold sReceiveHold[2];
++
++// Receive (EvalReceive, the state's own action): the reception at the
++// contact (EvPilotReception: kept by his first hit there after he can act
++// again, then he dribbles on, charges, passes on or starts his trick there).
++// Before the last moment the held best of the reception, a one-timer and a
++// one-touch pass (ReceiveHold); at the last moment the reception alone (the
++// Shoot and the Pass give the others).
++class PilotReceiveEvaluator : public PilotEvaluator
++{
++public:
++    virtual int GetAction() const { return PILOT_ACTION_RECEIVE; }
++    virtual const char* GetName() const { return "Receive"; }
++
++    virtual bool IsPossible(const PilotSituation& s, const char** ppWhyNot)
++    {
++        *ppWhyNot = s.pReceive != NULL ? NULL : "~no pass on its way";
++        return s.pReceive != NULL;
++    }
++
++    virtual void Evaluate(const PilotSituation& s, PilotOption* pOption)
++    {
++        const ReceiveView& view = GetReceiveView(s);
++        float fFree = GetReceiveFree(view);
++        char szReception[300];
++        pOption->eState = PILOT_RECEIVE;
++        const char* pNotYet;
++        ReceiveHold& hold = sReceiveHold[s.pFielder->m_pTeam->m_nSide & 1];
++        bool bLast = IsReceiveLastMoment(s, &pNotYet);
++        if (!bLast && hold.pReceive == s.pReceive && hold.nFrame >= 0)
++        {
++            pOption->fEv = hold.fEv;
++            AddPilotEvTerm(pOption, "held", hold.fEv);
++            SetPilotOptionWhy(pOption, "held since %d ticks: %s", s.nFrame - hold.nFrame, hold.szWhy);
++            return;
++        }
++        float fReception = EvPilotReception(s.pFielder, view.v3Contact, s.fCharge, view.fToContact + view.fLag, fFree,
++            view.v3Contact, fFree, szReception, sizeof(szReception));
++        // The ball reaches the contact before it can be taken (its no-pickup
++        // timer after the pass's release, sPassNoPickupTime): it passes him,
++        // lost there (from nm123).
++        float fNoPickup = g_pBall->m_tNoPickupTimer.GetSeconds();
++        if (!view.bLob && view.fToContact + FixedUpdateTask::GetPhysicsUpdateTick() <= fNoPickup)
++        {
++            fReception = -EvRisk(s.pFielder, view.v3Contact);
++            snprintf(szReception, sizeof(szReception), "the ball cannot be taken for %.2f s more, it passes him: lost "
++                "there", fNoPickup);
++        }
++        pOption->fEv = fReception;
++        hold.pReceive = s.pReceive;
++        hold.nJudged = s.nFrame;
++        hold.bLast = bLast;
++        AddPilotEvTerm(pOption, "free", fFree < 9.0f ? fFree : 9.0f);
++        SetPilotOptionWhy(pOption, "receives the %s at (%.1f, %.1f) in %.2f s (end lag %.2f s, %s), the first hit %s: %s",
++            view.bLob ? "lob" : "ground pass", view.v3Contact.x, view.v3Contact.y, view.fToContact, view.fLag,
++            GetReceiveLagKind(view.nKind), view.szFirst[0] != '\0' ? view.szFirst : "none", szReception);
++        if (bLast)
++        {
++            return;
++        }
++        // The first decision: the one-timer and the one-touch pass too; the
++        // best is held.
++        PilotOption shot;
++        shot.nTerms = 0;
++        shot.bPossible = true;
++        EvalPilotOneTimer(s, &shot);
++        PilotOption pass;
++        pass.nTerms = 0;
++        pass.bPossible = true;
++        pass.fEv = -99.0f;
++        EvalPilotOneTouchPass(s, &pass);
++        float fPass = pass.bPossible ? pass.fEv : -99.0f;
++        float fBest = fReception;
++        const char* pBest = "the reception";
++        if (shot.fEv > fBest)
++        {
++            fBest = shot.fEv;
++            pBest = "a one-timer";
++        }
++        if (fPass > fBest)
++        {
++            fBest = fPass;
++            pBest = "a one-touch pass";
++        }
++        hold.pReceive = s.pReceive;
++        hold.nFrame = s.nFrame;
++        hold.fEv = fBest;
++        snprintf(hold.szWhy, sizeof(hold.szWhy), "the best for the last moment %s %+.3f (the reception %+.3f, a "
++            "one-timer %+.3f, a one-touch pass %+.3f); the reception: %s", pBest, fBest, fReception, shot.fEv, fPass,
++            pOption->szWhy);
++        pOption->fEv = fBest;
++        AddPilotEvTerm(pOption, "held", fBest);
++        SetPilotOptionWhy(pOption, "%s", hold.szWhy);
++    }
++};
++
++// The Backslide's pressure (DesireBackslide::PlanBackslide): the first hit on
++// a spot (GetCarrierEarliestHit, standing, items too).
++static float GetBackslideHit(cFielder* pFielder, const nlVector3& v3Spot, cFielder* const* apIgnore, int nIgnore,
++    cFielder** ppThreat)
++{
++    CarrierHit hit;
++    float fHit = GetCarrierEarliestHit(pFielder, v3Spot, v3Zero, true, apIgnore, nIgnore, &hit, NULL, 0);
++    *ppThreat = hit.pOpponent;
++    return fHit;
++}
++
++// The plan of each side's backslide this tick (the Backslide state starts it).
++static BackslidePlan sPilotBackslidePlan[2];
++
++// Backslide (EvalBackslide): a ground pass before the reception animation
++// (its last chance the tick before it starts: a slide skips it), planned
++// now (PlanBackslide: the level's draw, the window, the ball's real path,
++// nobody in its way who wins): the reception at its end (EvPilotReception,
++// kept by its margin: the first hit there after it, the knocked over ones
++// not counted).
++class PilotBackslideEvaluator : public PilotEvaluator
++{
++public:
++    virtual int GetAction() const { return PILOT_ACTION_BACKSLIDE; }
++    virtual const char* GetName() const { return "Backslide"; }
++
++    virtual bool IsPossible(const PilotSituation& s, const char** ppWhyNot)
++    {
++        *ppWhyNot = NULL;
++        if (s.pReceive == NULL)
++        {
++            *ppWhyNot = "~no pass on its way";
++            return false;
++        }
++        const ReceiveView& view = GetReceiveView(s);
++        if (view.bLob)
++        {
++            *ppWhyNot = "a lob";
++            return false;
++        }
++        if (view.bAnimation || s.pReceive->HasPilotOneTouch())
++        {
++            *ppWhyNot = view.bAnimation ? "the reception animation runs" : "a one-touch is asked for";
++            return false;
++        }
++        return true;
++    }
++
++    virtual void Evaluate(const PilotSituation& s, PilotOption* pOption)
++    {
++        const ReceiveView& view = GetReceiveView(s);
++        BackslidePlan& plan = sPilotBackslidePlan[s.pFielder->m_pTeam->m_nSide & 1];
++        float fAnimStart = s.pReceive->GetContactAnim() > 0
++            ? s.pReceive->GetAnimStartTime() - FixedUpdateTask::GetPhysicsUpdateTick()
++            : -1.0f;
++        if (!DesireBackslide::PlanBackslide(s.pFielder, fAnimStart, view.fLag, GetBackslideHit, &plan))
++        {
++            pOption->bPossible = false;
++            pOption->pNotPossible = DesireBackslide::GetNote(s.pFielder);
++            return;
++        }
++        char szReception[300];
++        pOption->eState = PILOT_BACKSLIDE;
++        pOption->v3Point = plan.v3End;
++        pOption->fEv = EvPilotReception(s.pFielder, plan.v3End, s.fCharge, plan.fSlideEnd, plan.fSlideMargin,
++            plan.v3End, plan.fSlideMargin, szReception, sizeof(szReception));
++        AddPilotEvTerm(pOption, "free", plan.fSlideMargin < 9.0f ? plan.fSlideMargin : 9.0f);
++        SetPilotOptionWhy(pOption, "meets the ball at (%.1f, %.1f) in %.2f s%s, ends at (%.1f, %.1f): %s; %s",
++            plan.v3Intercept.x, plan.v3Intercept.y, plan.fInterceptTime, plan.bLastChance ? " (last chance)" : "",
++            plan.v3End.x, plan.v3End.y, szReception, plan.szWhat);
++    }
++};
++
+ static PilotDribbleEvaluator sPilotDribbleEvaluator;
+ static PilotShootEvaluator sPilotShootEvaluator;
+ static PilotChargeEvaluator sPilotChargeEvaluator;
+ static PilotDekeEvaluator sPilotDekeEvaluator;
+ static PilotShellEvaluator sPilotShellEvaluator;
++static PilotReceiveEvaluator sPilotReceiveEvaluator;
++static PilotBackslideEvaluator sPilotBackslideEvaluator;
+ 
+ PilotEvaluator* GetPilotEvaluator(int eAction)
+ {
+@@ -5469,6 +5927,10 @@ PilotEvaluator* GetPilotEvaluator(int eAction)
+         return GetPilotSelfPassEvaluator();
+     case PILOT_ACTION_SERVE_IT_UP:
+         return GetPilotServeItUpEvaluator();
++    case PILOT_ACTION_RECEIVE:
++        return &sPilotReceiveEvaluator;
++    case PILOT_ACTION_BACKSLIDE:
++        return &sPilotBackslideEvaluator;
+     default:
+         return NULL;
+     }
+@@ -5495,6 +5957,8 @@ static int GetPilotStateAction(ePilotState eState)
+         return PILOT_ACTION_DRIBBLE;
+     case PILOT_CHARGE:
+         return PILOT_ACTION_CHARGE;
++    case PILOT_RECEIVE:
++        return PILOT_ACTION_RECEIVE;
+     default:
+         return -1;
+     }
+@@ -5510,6 +5974,9 @@ bool IsPilotActionAllowed(ePilotState eState, int eAction)
+         return bDribble;
+     case PILOT_ACTION_PASS:
+     case PILOT_ACTION_SHOOT:
++        // Port tweak "Nightmare CPU", Receive: the one-touch pass and the
++        // one-timer.
++        return bDribble || bCharge || eState == PILOT_RECEIVE;
+     case PILOT_ACTION_CHARGE:
+     case PILOT_ACTION_DEKE:
+     case PILOT_ACTION_SHELL:
+@@ -5517,6 +5984,9 @@ bool IsPilotActionAllowed(ePilotState eState, int eAction)
+     case PILOT_ACTION_SELF_PASS:
+     case PILOT_ACTION_SERVE_IT_UP:
+         return bDribble;
++    case PILOT_ACTION_RECEIVE:
++    case PILOT_ACTION_BACKSLIDE:
++        return eState == PILOT_RECEIVE;
+     default:
+         return false;
+     }
+@@ -5551,12 +6021,39 @@ public:
+ 
+     const PilotOption& GetOption(int eAction) const { return maOptions[eAction]; }
+ 
++    // Port tweak "Nightmare CPU", Receive: a decision of this tick that kept
++    // eState (the reception's first decision, its last moment): szText its
++    // EV, why and the next best ones, the options to the detail log; false:
++    // its own action was not possible.
++    bool DescribeKept(cFielder* pFielder, ePilotState eState, char* szText, int nSize)
++    {
++        int eStay = GetPilotStateAction(eState);
++        if (eStay < 0 || !maOptions[eStay].bPossible)
++        {
++            return false;
++        }
++        const PilotOption& stay = maOptions[eStay];
++        char szNext[200];
++        int nNext = DescribeNext(eStay, szNext, sizeof(szNext));
++        snprintf(szText, nSize, "EV %+.3f: %s%s%s", stay.fEv, stay.szWhy, nNext > 0 ? "; next: " : "", szNext);
++        LogOptions(pFielder, eState, eStay);
++        return true;
++    }
++
+     bool Choose(cFielder* pFielder, ePilotState eState, PilotNext* pNext)
+     {
+         static char szReason[1400];
+         int nSide = pFielder->m_pTeam->m_nSide & 1;
+         ResetPilotSkips(nSide);
+         int eStay = GetPilotStateAction(eState);
++        if (eStay < 0 || (pFielder->m_pBall == NULL && GetPilotReception(pFielder) == NULL))
++        {
++            return false;
++        }
++        // Port tweak "Nightmare CPU", Receive: once the ball is his, the
++        // Receive state moves to the Dribble first (its Update), whose choice
++        // judges every action with the ball.
++        if (eState == PILOT_RECEIVE && GetPilotReception(pFielder) == NULL)
+         {
+             return false;
+         }
+@@ -5664,6 +6161,7 @@ private:
+             || nGoalieAction == GOALIEACTION_PURSUE_BALL_POUNCE || nGoalieAction == GOALIEACTION_PURSUE_DEKE;
+         s->pView = NULL;
+         s->bThreat = false;
++        s->pReceive = GetPilotReception(pFielder);
+         int nAction = pFielder->m_eActionState;
+         bool bRunning = nAction == ACTION_RUNNING_WB || nAction == ACTION_NEED_ACTION;
+         if (IsPilotDribbleState(eState) && bRunning)
+@@ -5676,9 +6174,11 @@ private:
+                 s->bThreat = GetPilotWayThreat(pFielder, view.bJudged ? view.aWays[0] : view.current, true, &s->threat);
+             }
+         }
++        else if (s->pReceive == NULL)
+         {
+             s->bThreat = GetPilotStandingThreat(pFielder, &s->threat);
+         }
++        s->bStand = s->pReceive == NULL && GetPilotStandThreat(pFielder, s->bGoalieRush, &s->stand);
+     }
+ 
+     void Judge(PilotSituation* s, int eAction)
+@@ -6008,6 +6508,10 @@ public:
+ // The pilot's Shoot, a human's B: with the ball a tap (the windup, released
+ // on the next tick with InitActionShot; out of the Charge at once), a loose
+ // ball in reach shot out of the air (InitActionLooseBallShot, the Trick's
++// volley; the pilot's control held until its kick, HoldsLooseBall: nm126,
++// before a teammate nearer the ball took over at once and played it before
++// the kick, frames 4992 and 6424 of the test of 2026-12-04). Aimed at the
++// side next.fAim names, else ChoosePilotShotAim.
+ class PilotShoot : public PilotState
+ {
+ public:
+@@ -6016,6 +6520,8 @@ public:
+         , mbRelease(false)
+         , mnWindupFrame(0)
+         , mbLob(false)
++        , mbOneTouch(false)
++        , mbVolley(false)
+     {
+     }
+ 
+@@ -6036,6 +6542,32 @@ public:
+             mfAim = ChoosePilotShotAim(pFielder, szAim, sizeof(szAim));
+         }
+         int nAction = pFielder->m_eActionState;
++        // On a reception (Receive): a one-timer at the contact, the
++        // reception's own (DesireReceivePass::RequestOneTouchShot).
++        mbOneTouch = false;
++        mbVolley = false;
++        DesireReceivePass* pReceive = GetPilotReception(pFielder);
++        if (pReceive != NULL)
++        {
++            if (!pReceive->CanPilotRequestOneTouch())
++            {
++                return false;
++            }
++            pReceive->RequestOneTouchShot(mbLob);
++            if (!pReceive->IsOneTouchShot())
++            {
++                return false;
++            }
++            mbOneTouch = true;
++            SetPilotShotAim(pFielder, mfAim);
++            const nlVector3& v3Contact = pReceive->GetBallContactPosition();
++            PilotNote(pFielder, "a %sone-timer at the contact (%.1f, %.1f) in %.2f s%s, %.1f from the goal, charge %.1f -> "
++                "%.1f, %s", mbLob ? "lob " : "", v3Contact.x, v3Contact.y, g_pBall->m_tPassTargetTimer.GetSeconds(),
++                pReceive->meDesireSubState == RECEIVE_PASS_ANIMATION ? " (late: the reception animation runs)" : "",
++                GetCarrierDistance(v3Contact, pFielder->m_pTeam->GetOtherNet()->m_v3NetLocation),
++                GetBallChargeValue(g_pBall, 0), GetBallChargeAfterShot(pFielder), szAim);
++            return true;
++        }
+         if (g_pBall->m_pOwner != pFielder)
+         {
+             // A loose ball (the Trick checks the reach and the ticks).
+@@ -6046,6 +6578,9 @@ public:
+                 SetPilotShotAim(pFielder, 0.0f);
+                 return false;
+             }
++            mbVolley = true;
++            PilotNote(pFielder, "%s the loose ball (%.1f, %.1f, height %.1f), %.1f from the goal, charge %.1f -> %.1f, %s; "
++                "keeps control until the kick",
+                 mbLob ? "lobs" : "shoots", g_pBall->m_v3Position.x, g_pBall->m_v3Position.y, g_pBall->m_v3Position.z,
+                 GetCarrierGoalDistance(pFielder), GetBallChargeValue(g_pBall, 0), GetBallChargeAfterShot(pFielder), szAim);
+             return true;
+@@ -6081,6 +6616,12 @@ public:
+ 
+     virtual bool Update(cFielder* pFielder, float, PilotNext* pNext)
+     {
++        // The one-timer's aim holds until the contact (TakePilotShotAim).
++        if (mbOneTouch && pFielder->m_pBall == NULL)
++        {
++            SetPilotShotAim(pFielder, mfAim);
++            return false;
++        }
+         if (pFielder->m_pBall == NULL)
+         {
+             return false;
+@@ -6101,6 +6642,24 @@ public:
+         return false;
+     }
+ 
++    virtual void Reset()
++    {
++        mbOneTouch = false;
++        mbVolley = false;
++    }
++    // A one-timer keeps control until the contact, a loose ball's volley
++    // until its kick (the ball's state a shot; its action over: no kick).
++    virtual bool HoldsLooseBall(cFielder* pFielder) const
++    {
++        if (mbVolley)
++        {
++            int nState = (int)g_pBall->meBallState;
++            return pFielder->m_eActionState == ACTION_LOOSE_BALL_SHOT && nState != BALL_STATE_SHOT
++                && nState != BALL_STATE_CHIP_SHOT;
++        }
++        return mbOneTouch && GetPilotReception(pFielder) != NULL;
++    }
++
+ private:
+     bool Release(cFielder* pFielder)
+     {
+@@ -6131,6 +6690,8 @@ private:
+     bool mbRelease;
+     int mnWindupFrame;
+     bool mbLob;
++    bool mbOneTouch;
++    bool mbVolley;
+ };
+ 
+ // The pilot's Pass, a human's A: to next.pTarget, else the script's best pass
+@@ -6140,6 +6701,11 @@ private:
+ class PilotPass : public PilotState
+ {
+ public:
++    PilotPass()
++        : mbOneTouch(false)
++    {
++    }
++
+     virtual const char* GetName() const { return "Pass"; }
+ 
+     virtual bool Enter(cFielder* pFielder, const PilotNext& next)
+@@ -6149,6 +6715,29 @@ public:
+         {
+             return false;
+         }
++        // On a reception (Receive): a one-touch pass right at the contact
++        // (DesireReceivePass::RequestOneTouchPass; from a lob a volley pass).
++        mbOneTouch = false;
++        DesireReceivePass* pReceive = GetPilotReception(pFielder);
++        if (pReceive != NULL)
++        {
++            if (!pReceive->CanPilotRequestOneTouch())
++            {
++                return false;
++            }
++            pReceive->RequestOneTouchPass(next.bLob, pTarget);
++            if (!pReceive->HasPilotOneTouch() || pReceive->IsOneTouchShot())
++            {
++                return false;
++            }
++            mbOneTouch = true;
++            PilotNote(pFielder, "a one-touch pass %s to %s at the contact in %.2f s, %.1f away, charge %.1f -> %.1f",
++                next.bLob ? "lobbed" : "on the ground", GetCarrierLabel(pTarget),
++                g_pBall->m_tPassTargetTimer.GetSeconds(),
++                GetCarrierDistance(pReceive->GetBallContactPosition(), pTarget->m_DetChar.m_v3Position),
++                GetBallChargeValue(g_pBall, 0), GetBallChargeAfterPass(pFielder));
++            return true;
++        }
+         bool bLoose = g_pBall->m_pOwner != pFielder;
+         if (bLoose)
+         {
+@@ -6185,6 +6774,16 @@ public:
+         pNext->pReason = "the pass did not go";
+         return true;
+     }
++
++    virtual void Reset() { mbOneTouch = false; }
++    // A one-touch pass keeps control until the contact.
++    virtual bool HoldsLooseBall(cFielder* pFielder) const
++    {
++        return mbOneTouch && GetPilotReception(pFielder) != NULL;
++    }
++
++private:
++    bool mbOneTouch;
+ };
+ 
+ // A change of the holder desire to an original one the pilot leaves an action
+@@ -6357,6 +6956,128 @@ public:
+     }
+ };
+ 
++// Receive: a pass comes to the pilot. The original reception
++// (DesireReceivePass) runs it: the timed approach, the jump for a lob, the
++// contact animation. The script's choices are ignored; every tick until the
++// contact the chooser weighs the reception against a one-timer, the
++// backslide and a one-touch pass (RunPilotReceive, the Receive evaluators).
++// With the ball, the Dribble.
++class PilotReceive : public PilotState
++{
++public:
++    PilotReceive() { Reset(); }
++
++    virtual const char* GetName() const { return "Receive"; }
++
++    virtual bool Enter(cFielder* pFielder, const PilotNext&)
++    {
++        Reset();
++        DesireReceivePass* pReceive = GetPilotReception(pFielder);
++        if (pReceive == NULL)
++        {
++            return false;
++        }
++        static const char* sShooters[] = { "weak", "medium", "strong" };
++        const nlVector3& v3Contact = pReceive->GetBallContactPosition();
++        char szSpot[400];
++        DescribePilotPassSpot(pFielder, pReceive->IsVolleyReceive(), pReceive->GetPassIntercept(), szSpot,
++            sizeof(szSpot));
++        CarrierLog("%s: -> Receive: a %s, the contact at (%.1f, %.1f) in %.2f s (pass %.0f %% done), %s, charge %.1f, "
++                   "a %s shooter, in %s half, %.1f from the goalie, %.1f from the goal (his range %.1f), level %d",
++            GetCarrierLabel(pFielder), pReceive->IsVolleyReceive() ? "lob" : "ground pass", v3Contact.x, v3Contact.y,
++            g_pBall->m_tPassTargetTimer.GetSeconds(), 100.0f * g_pBall->GetPassProgress(), szSpot,
++            GetBallChargeValue(g_pBall, 0), sShooters[GetCarrierShooter(pFielder)],
++            IsInCarrierOpponentsHalf(pFielder, v3Contact) ? "the opponents'" : "its own",
++            GetCarrierDistance(v3Contact, pFielder->m_pTeam->GetOtherTeam()->GetGoalie()->m_DetChar.m_v3Position),
++            GetCarrierDistance(v3Contact, pFielder->m_pTeam->GetOtherNet()->m_v3NetLocation), GetPilotRange(pFielder),
++            GetNightmareLevel(pFielder->m_pTeam));
++        return true;
++    }
++
++    // From the holder desire once the reception is over with the ball.
++    virtual bool Update(cFielder* pFielder, float, PilotNext* pNext)
++    {
++        if (pFielder->m_pBall == NULL)
++        {
++            return false;
++        }
++        AddScriptSkip(pFielder);
++        // The backslide's note: why it was not taken (the detail of the line).
++        static char sszWhy[2][560];
++        char* szWhy = sszWhy[pFielder->m_pTeam->m_nSide & 1];
++        const char* pNote = DesireBackslide::GetNote(pFielder);
++        snprintf(szWhy, sizeof(sszWhy[0]), "received the ball%s%s%s", pNote[0] != '\0' ? " (backslide: " : "", pNote,
++            pNote[0] != '\0' ? ")" : "");
++        pNext->eState = PILOT_DRIBBLE;
++        pNext->pReason = szWhy;
++        return true;
++    }
++
++    virtual void Reset()
++    {
++        mszScript[0] = '\0';
++        mnScript = 0;
++    }
++
++    virtual bool HoldsLooseBall(cFielder* pFielder) const { return GetPilotReception(pFielder) != NULL; }
++
++    // A change the script asked for and the Receive state ignored.
++    void NoteScript(const char* pWhat)
++    {
++        if (mnScript < (int)sizeof(mszScript) - 1)
++        {
++            mnScript += snprintf(mszScript + mnScript, sizeof(mszScript) - mnScript, "%s%s", mnScript > 0 ? ", " : "",
++                pWhat);
++        }
++    }
++
++    // The script's ignored changes, for the line's "not:" list.
++    void AddScriptSkip(cFielder* pFielder)
++    {
++        if (mnScript > 0)
++        {
++            PilotSkip(pFielder, "the script's %s (ignored)", mszScript);
++        }
++    }
++
++private:
++    char mszScript[120];
++    int mnScript;
++};
++
++// Backslide: the slide toward the ground pass as its evaluator planned it
++// this tick (DesireBackslide::StartBackslide; the receiver then changes to
++// FIELDER_DESIRE_BACKSLIDE), then the Dribble with the ball.
++class PilotBackslide : public PilotState
++{
++public:
++    virtual const char* GetName() const { return "Backslide"; }
++
++    virtual bool Enter(cFielder* pFielder, const PilotNext&)
++    {
++        return GetPilotReception(pFielder) != NULL
++            && DesireBackslide::StartBackslide(pFielder, sPilotBackslidePlan[pFielder->m_pTeam->m_nSide & 1]);
++    }
++
++    virtual bool Update(cFielder* pFielder, float, PilotNext* pNext)
++    {
++        int nAction = pFielder->m_eActionState;
++        if (pFielder->m_pBall == NULL || (nAction != ACTION_RUNNING_WB && nAction != ACTION_NEED_ACTION))
++        {
++            return false;
++        }
++        pNext->eState = PILOT_DRIBBLE;
++        pNext->pReason = "the slide took the ball";
++        return true;
++    }
++
++    // The slide keeps control while the ball is loose.
++    virtual bool HoldsLooseBall(cFielder* pFielder) const
++    {
++        return pFielder->GetDesireState() == FIELDER_DESIRE_BACKSLIDE;
++    }
++};
++
+ // The driver: the pilot states of each side and where its pilot is.
+ struct PilotMemory
+ {
+@@ -6372,6 +7093,8 @@ static PilotCharge sPilotCharge[2];
+ static PilotShoot sPilotShoot[2];
+ static PilotPass sPilotPass[2];
+ static PilotDeke sPilotDeke[2];
++static PilotReceive sPilotReceive[2];
++static PilotBackslide sPilotBackslide[2];
+ // The aim of the pilot's next shot (TakePilotShotAim), for at most 1 s: a
+ // loose ball's shot takes it only at the contact, after the states ended.
+ static float sfPilotShotAim[2];
+@@ -6397,6 +7120,10 @@ static PilotState* GetPilotState(int nSide, ePilotState eState)
+         return GetPilotTrick(nSide);
+     case PILOT_SERVE_IT_UP:
+         return GetPilotServeItUp(nSide);
++    case PILOT_RECEIVE:
++        return &sPilotReceive[nSide];
++    case PILOT_BACKSLIDE:
++        return &sPilotBackslide[nSide];
+     default:
+         return NULL;
+     }
+@@ -6818,6 +7545,155 @@ bool TakePilotShotAim(cFielder* pFielder, float* pAim)
+     return true;
+ }
+ 
++// Receive's driver (Pilot.h): the pilot's reception under way, as
++// HasPilotControl requires (gameplay, no super power or star).
++static bool IsPilotReceiving(cFielder* pFielder, DesireReceivePass* pReceive)
++{
++    ScriptMachine* pMachine = pFielder->m_pAIContext->mScriptMachine;
++    return IsNightmarePilot(pFielder) && g_pGame->IsGameplayOrOvertime()
++        && !IsConcurrentStateActive(pMachine, FIELDER_DESIRE_SUPER_POWER)
++        && !IsConcurrentStateActive(pMachine, FIELDER_DESIRE_STAR) && pReceive != NULL
++        && GetPilotReception(pFielder) == pReceive;
++}
++
++// The script's changes ignored on this pass, by desire (traced once each).
++static int snPilotScriptIgnored[2];
++
++void StartPilotReceive(cFielder* pFielder)
++{
++    DesireBackslide::ResetForPass(pFielder);
++    if (!IsNightmareCpu(pFielder))
++    {
++        return;
++    }
++    int nSide = pFielder->m_pTeam->m_nSide & 1;
++    snPilotScriptIgnored[nSide] = 0;
++    sReceiveHold[nSide].pReceive = NULL;
++    sReceiveHold[nSide].nFrame = -1;
++    sReceiveHold[nSide].nJudged = -1;
++    // A new pass to the receiver: its reception starts afresh.
++    PilotMemory& memory = sPilotMemory[nSide];
++    if (memory.nFielder == GetPilotFielderIndex(pFielder)
++        && (memory.eState == PILOT_RECEIVE || memory.eState == PILOT_BACKSLIDE || memory.eState == PILOT_SHOOT
++            || memory.eState == PILOT_PASS))
++    {
++        EndPilotStates(nSide, pFielder, "a new pass comes");
++    }
++}
++
++bool IgnorePilotScriptReceive(cFielder* pFielder, int nDesire)
++{
++    DesireReceivePass* pReceive = GetPilotReception(pFielder);
++    int nSide = pFielder->m_pTeam->m_nSide & 1;
++    // Also after the contact while the reception's animation runs (the ball
++    // his, the pilot's Receive, or its one-timer or one-touch pass, still
++    // open): the script's late one-timer is not taken either.
++    const PilotMemory& memory = sPilotMemory[nSide];
++    bool bAfterContact = g_pBall->m_pOwner == pFielder && HasPilotControl(pFielder)
++        && memory.nFielder == GetPilotFielderIndex(pFielder)
++        && (memory.eState == PILOT_RECEIVE || memory.eState == PILOT_SHOOT || memory.eState == PILOT_PASS);
++    if (!bAfterContact && !IsPilotReceiving(pFielder, pReceive))
++    {
++        return false;
++    }
++    int nBit = nDesire >= 0 && nDesire < 31 ? 1 << nDesire : 1 << 30;
++    if ((snPilotScriptIgnored[nSide] & nBit) == 0)
++    {
++        snPilotScriptIgnored[nSide] |= nBit;
++        sPilotReceive[nSide].NoteScript(nDesire == FIELDER_DESIRE_SHOOT ? "one-timer"
++                : nDesire == FIELDER_DESIRE_PASS                     ? "one-touch pass"
++                                                                     : GetPilotDesireName(nDesire));
++    }
++    return true;
++}
++
++bool RunPilotReceive(cFielder* pFielder, DesireReceivePass* pReceive, float fDeltaT, DesireUpdate* pUpdate)
++{
++    if (!IsPilotReceiving(pFielder, pReceive))
++    {
++        return false;
++    }
++    int nSide = pFielder->m_pTeam->m_nSide & 1;
++    PilotMemory& memory = sPilotMemory[nSide];
++    int nIndex = GetPilotFielderIndex(pFielder);
++    if (memory.nFielder != nIndex)
++    {
++        if (memory.nFielder >= 0 && memory.eState != PILOT_NONE)
++        {
++            EndPilotStates(nSide, pFielder->m_pTeam->GetFielder(memory.nFielder), "control moved on");
++        }
++        memory.nFielder = nIndex;
++        memory.eState = PILOT_NONE;
++    }
++    if (memory.eState == PILOT_NONE)
++    {
++        PilotNext start;
++        start.eState = PILOT_RECEIVE;
++        if (!sPilotReceive[nSide].Enter(pFielder, start))
++        {
++            return false;
++        }
++        memory.eState = PILOT_RECEIVE;
++        memory.nStateFrame = GetFixedUpdateTask()->GetFrame();
++        memory.eFailed = PILOT_NONE;
++    }
++    // A one-timer or one-touch pass waits for the contact (the Shoot keeps
++    // its aim); any other state is left alone.
++    if (memory.eState == PILOT_SHOOT || memory.eState == PILOT_PASS)
++    {
++        PilotNext own;
++        GetPilotState(nSide, memory.eState)->Update(pFielder, fDeltaT, &own);
++        return false;
++    }
++    if (memory.eState != PILOT_RECEIVE)
++    {
++        return false;
++    }
++
++    PilotChooser& chooser = sPilotChooser[nSide];
++    PilotNext next;
++    bool bChange = chooser.Choose(pFielder, PILOT_RECEIVE, &next);
++    // A possible slide not taken: the backslide's note counts it.
++    const PilotOption& slide = chooser.GetOption(PILOT_ACTION_BACKSLIDE);
++    if (slide.bPossible && (!bChange || next.eState != PILOT_BACKSLIDE))
++    {
++        static char szRefused[2][160];
++        int eBest = bChange ? (next.eState == PILOT_SHOOT ? PILOT_ACTION_SHOOT : PILOT_ACTION_PASS)
++                            : PILOT_ACTION_RECEIVE;
++        snprintf(szRefused[nSide], sizeof(szRefused[0]), "EV %+.3f, the %s's %+.3f", slide.fEv,
++            GetPilotEvaluator(eBest)->GetName(), chooser.GetOption(eBest).fEv);
++        DesireBackslide::NoteRefused(pFielder, szRefused[nSide]);
++    }
++    if (!bChange)
++    {
++        // The reception kept at its first decision or its last moment: a line
++        // with its EV and the options.
++        const ReceiveHold& hold = sReceiveHold[nSide];
++        static char szKept[2][1400];
++        if (hold.pReceive == pReceive && hold.nJudged == GetFixedUpdateTask()->GetFrame()
++            && chooser.DescribeKept(pFielder, PILOT_RECEIVE, szKept[nSide], sizeof(szKept[0])))
++        {
++            OpenPilotLine(nSide, "%s: Receive: %s: %s", GetCarrierLabel(pFielder),
++                hold.bLast ? "the reception at the last moment" : "the reception held until the last moment",
++                szKept[nSide]);
++            FlushPilotLine(nSide);
++        }
++        ResetPilotSkips(nSide);
++        return false;
++    }
++    sPilotReceive[nSide].AddScriptSkip(pFielder);
++    bool bChanged = ChangePilotState(pFielder, memory, next);
++    FlushPilotLine(nSide);
++    ResetPilotSkips(nSide);
++    if (bChanged && next.eState == PILOT_BACKSLIDE)
++    {
++        *pUpdate = DESIRE_CHANGE;
++        pUpdate->SetParameter(8, FuzzyVariant(FT_INT, FIELDER_DESIRE_BACKSLIDE));
++        return true;
++    }
++    return false;
++}
++
+ DesirePilot::DesirePilot()
+     : Desire(FIELDER_DESIRE_PILOT, UnsetTransitionFunc(g_UnsetTransitionFunc))
+ {

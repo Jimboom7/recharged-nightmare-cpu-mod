@@ -1,0 +1,181 @@
+Subject: Nightmare CPU: log
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+The tweak's traces (NightmareLogLine: CarrierLog, the slow tick, the CPU
+sides' levels) appear only at [advanced] log_level = debug, as the
+program's own debug lines ("[DEBUG] [nightmare_cpu] ..." in recharged.log);
+the program passes that level to the game modules
+(mscharged_log_level_debug, src/platform/competitive_match.cpp). The logs
+never change a decision.
+
+diff --git a/include/Game/AI/AiUtil.h b/include/Game/AI/AiUtil.h
+index 95adf419f530..e53fb54294f1 100644
+--- a/include/Game/AI/AiUtil.h
++++ b/include/Game/AI/AiUtil.h
+@@ -51,6 +51,17 @@ class cTeam;
+ class cPlayer;
+ // The tweak is on and pTeam has no human player.
+ bool IsNightmareTeam(cTeam* pTeam);
++// The tweak's lines in the program's log (AiUtil.cpp: the debug builds' on
++// the verbose console, a release build's only at log level debug; the
++// format without a newline).
++void NightmareLogLine(const char* format, ...);
++// Whether the detail log is written (the debug builds only): its details
++// need not be put together otherwise.
++bool IsNightmareDetailLogOn();
++// Traces of the tweak's decisions (NightmareLogLine), frame-stamped.
++// In debug builds each also goes to the detail log
++// (logs/nightmare-cpu-detail.log, beside recharged.log; else in the working
++// directory), with its details
+ // (szDetail, CarrierLogDetail; NULL for none) and the whole scene: the ball, every player's position, facing, velocity
+ // and action, the items in play and the ones the teams hold.
+ void CarrierLog(const char* format, ...);
+diff --git a/include/mscharged_tweaks.h b/include/mscharged_tweaks.h
+index a6cc4b18ee11..bac6dc920a24 100644
+--- a/include/mscharged_tweaks.h
++++ b/include/mscharged_tweaks.h
+@@ -38,6 +38,10 @@ enum
+ };
+ 
+ bool mscharged_tweak_enabled(int tweak);
++// Port tweak "Nightmare CPU": the program asked for debug-level output
++// ([advanced] log_level = debug: competitive_match.cpp, whose
++// charged_configure_dwc_report comes only then).
++bool mscharged_log_level_debug(void);
+ 
+ // European revision 1 data on the revision 2 code (set by the host for such a
+ // disc, whatever the enabled set): its sound bank number, presentation script
+diff --git a/src/Game/AI/AiUtil.cpp b/src/Game/AI/AiUtil.cpp
+index 42439975fa10..73d64e0cad8a 100644
+--- a/src/Game/AI/AiUtil.cpp
++++ b/src/Game/AI/AiUtil.cpp
+@@ -929,6 +929,49 @@ bool IsNightmareCpu(cFielder* pFielder)
+     return IsNightmareTeam(pFielder->m_pTeam) && pFielder->GetGlobalPad() == NULL;
+ }
+ 
++// The debug log: the detail log, and the traces on the verbose console in
++// every match, only in the private fork's debug builds (the test patch 1999
++// defines MSCHARGED_NIGHTMARE_DEBUG_LOG). A release build writes no detail
++// log, and its traces only at [advanced] log_level = debug, as the program's
++// own debug lines (mscharged_log_level_debug; "[DEBUG] [nightmare_cpu] ...").
++// Neither changes a decision: a replay decides alike whatever its log.
++#if defined(MSCHARGED_NIGHTMARE_DEBUG_LOG)
++static const bool sbDebugLog = true;
++#else
++static const bool sbDebugLog = false;
++#endif
++
++bool IsNightmareDetailLogOn()
++{
++    return sbDebugLog;
++}
++
++static bool IsNightmareTraceOn()
++{
++    return sbDebugLog || mscharged_log_level_debug();
++}
++
++void NightmareLogLine(const char* format, ...)
++{
++    if (!IsNightmareTraceOn())
++    {
++        return;
++    }
++    char szLine[2200];
++    va_list args;
++    va_start(args, format);
++    vsnprintf(szLine, sizeof(szLine), format, args);
++    va_end(args);
++    if (sbDebugLog)
++    {
++        nlPrintf("%s\n", szLine);
++    }
++    else
++    {
++        fprintf(stderr, "[DEBUG] [nightmare_cpu] %s\n", szLine);
++    }
++}
++
+ // The detail log: opened (emptied) at the first trace, written through a
+ // buffer of sDetailLogBuffer bytes and flushed at most once every
+ // sDetailLogFlushFrames (a flush after each entry cost a write to the disk
+@@ -944,6 +987,7 @@ static int snDetailLogFlushFrame;
+ 
+ static void WriteDetailLog(const char* format, ...)
+ {
++    if (!sbDebugLog || spDetailLog == NULL || snDetailLogBytes > sDetailLogMaxBytes)
+     {
+         return;
+     }
+@@ -1097,11 +1141,20 @@ static void WriteDetailScene()
+ 
+ static void WriteCarrierLog(const char* szDetail, const char* format, va_list args)
+ {
++    if (!IsNightmareTraceOn())
++    {
++        return;
++    }
+     NightmareTime time(NM_TIME_LOG);
+     char message[2048];
+     vsnprintf(message, sizeof(message), format, args);
+     int nFrame = GetFixedUpdateTask()->GetFrame();
+     float fTime = (float)nFrame * FixedUpdateTask::GetPhysicsUpdateTick();
++    NightmareLogLine("Nightmare CPU [frame %d, %.2f s]: %s", nFrame, fTime, message);
++    if (!sbDebugLog)
++    {
++        return;
++    }
+     if (spDetailLog == NULL && !sbDetailLogFailed)
+     {
+         // In logs/ beside recharged.log (the session log's folder, the working
+@@ -1251,6 +1304,7 @@ static void CloseNightmareTick()
+                 snprintf(szLine + nLength, sizeof(szLine) - nLength, " (%d more over 3 ms since the last)",
+                     t.nSlowUnlogged);
+             }
++            NightmareLogLine("%s", szLine);
+             WriteDetailLog("%s\n", szLine);
+             t.nSlowLoggedFrame = nFrame;
+             t.nSlowUnlogged = 0;
+diff --git a/src/Game/AI/DesireRunToNet.cpp b/src/Game/AI/DesireRunToNet.cpp
+index 67735ccc9e21..39a7e0b57e7f 100644
+--- a/src/Game/AI/DesireRunToNet.cpp
++++ b/src/Game/AI/DesireRunToNet.cpp
+@@ -2262,6 +2262,7 @@ static void DescribePilotTrickPull(cFielder* pFielder, const nlVector3& v3Spot,
+ static void DetailDribbleView(cFielder* pFielder)
+ {
+     DribbleView& view = GetDribbleView(pFielder);
++    if (!IsNightmareDetailLogOn() || view.nFrame < 0 || view.bDetailed)
+     {
+         return;
+     }
+@@ -7560,6 +7561,10 @@ static void FlushPilotDribbleNote(int nSide)
+ 
+ void PilotDetail(cFielder* pFielder, const char* format, ...)
+ {
++    if (!IsNightmareDetailLogOn())
++    {
++        return;
++    }
+     PilotTrace& trace = sPilotTrace[pFielder->m_pTeam->m_nSide & 1];
+     va_list args;
+     va_start(args, format);
+diff --git a/src/Game/GameInfo.cpp b/src/Game/GameInfo.cpp
+index 3cebe2a335de..d856e89fc7fd 100644
+--- a/src/Game/GameInfo.cpp
++++ b/src/Game/GameInfo.cpp
+@@ -572,6 +572,7 @@ void GameInfoManager::ApplyDifficultySettings()
+             if (mCurrentDifficulty[i] != 7)
+             {
+                 SetNightmareLevel(i, mCurrentDifficulty[i]);
++                NightmareLogLine("Nightmare CPU: the %s CPU side plays at level %d (skill %d chosen), the game's AI at skill 5",
+                     i == 0 ? "home" : "away", mCurrentDifficulty[i] < 1 ? 1 : mCurrentDifficulty[i],
+                     mCurrentDifficulty[i]);
+                 mCurrentDifficulty[i] = 5;
+@@ -580,6 +581,7 @@ void GameInfoManager::ApplyDifficultySettings()
+     }
+     else
+     {
++        NightmareLogLine("Nightmare CPU: not in this match (%s)", GetNightmareOffReason());
+     }
+ #endif
+ }

@@ -1,0 +1,781 @@
+Subject: Nightmare CPU: core
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+Port tweak "Nightmare CPU", its base: the gate (IsNightmareCpuOn), the
+teams it plays (IsNightmareTeam: no human player; IsNightmareCpu: their CPU
+fielders, so a human's teammates keep the original AI) and its level: a CPU
+side's chosen skill (1 to 5) sets how precisely the tweak plays
+(SetNightmareLevel, GetNightmareLevel), while the game's own AI plays that
+side at skill 5 (GameInfoManager::ApplyDifficultySettings).
+
+Each such team has one pilot, the character the tweak controls as a human
+controls one (UpdateNightmarePilot, each tick in cTeam::Update): the ball's
+owner, else the pass target, else the best interceptor, held at least
+0.4 s. It shows the marker an online opponent's player would have
+(Indicators.cpp). Traces (CarrierLog) name each pilot switch and what
+happens to the carrier. FIELDER_DESIRE_TWEAK_END counts the fielder
+machine's states after the desires the later patches add.
+
+diff --git a/include/Game/AI/AiUtil.h b/include/Game/AI/AiUtil.h
+index 4f2795d9ed3b..58c01b5502f2 100644
+--- a/include/Game/AI/AiUtil.h
++++ b/include/Game/AI/AiUtil.h
+@@ -29,5 +29,47 @@ unsigned short SeekDirection(unsigned short current, unsigned short desired, flo
+ bool IsPointInCone(const nlVector3& point, const nlVector3& pivot, const nlVector3& plane1, const nlVector3& plane2);
+ void MakePerpendicularPlane(const nlVector3& position, const nlVector3& normal, nlVector4& plane, float offset);
+ void MakePerpendicularPlane(const nlVector3& position, unsigned short normalAngle, nlVector4& plane, float offset);
++#if defined(MSCHARGED_TWEAKS)
++bool IsNightmareCpuOn();
++class cFielder;
++// The tweak is on and pFielder is a CPU fielder (no pad) of a team without a
++// human player: the tweak never changes a human's teammates.
++bool IsNightmareCpu(cFielder* pFielder);
++class cTeam;
++class cPlayer;
++// The tweak is on and pTeam has no human player.
++bool IsNightmareTeam(cTeam* pTeam);
++// (szDetail, CarrierLogDetail; NULL for none) and the whole scene: the ball, every player's position, facing, velocity
++// and action, the items in play and the ones the teams hold.
++void CarrierLog(const char* format, ...);
++void CarrierLogDetail(const char* szDetail, const char* format, ...);
++// "Name [home or away] (x, y)" of a player, for the traces.
++const char* GetCarrierLabel(cPlayer* pPlayer);
++// Every tick for each fielder (FielderDesireMachine::Update): each action a
++// fielder the tweak plays starts with the ball (or a pass coming to him, or
++// just after losing it) is traced.
++void LogCarrierAction(cFielder* pFielder);
++// The pilot: the one character of a team the tweak plays that the tweak
++// controls, like a human controls one (the others keep the original AI). The
++// one with the ball, else the one the pass goes to, else the one closest to
++// the ball (the team's best interceptor, held for a moment). Chosen once per
++// tick in cTeam::Update, before the characters; NULL when there is none.
++void UpdateNightmarePilot(cTeam* pTeam, float fDeltaT);
++cPlayer* GetNightmarePilot(cTeam* pTeam);
++// pFielder is a CPU fielder the tweak plays and its team's pilot; the ball
++// decides at once (owner or pass target), also before the next choice.
++bool IsNightmarePilot(cFielder* pFielder);
++// pPlayer carries its team's pilot marker (the HUD's number over the head);
++// *pTime: seconds since it became the pilot.
++bool IsNightmarePilotShown(cPlayer* pPlayer, float* pTime);
++// The skill chosen for a CPU side (1 to 5) while the tweak is on: the game
++// itself then plays that side at skill 5 (GameInfoManager::
++// ApplyDifficultySettings), and the tweak's own moves get less precise per
++// level below 5. 5 when never set.
++void SetNightmareLevel(int nSide, int nLevel);
++int GetNightmareLevel(cTeam* pTeam);
++// 5 less the level: 0 at level 5, 4 at level 1.
++int GetNightmareLevelsBelowTop(cTeam* pTeam);
++#endif
+ 
+ #endif
+diff --git a/include/Game/AI/FielderDesireTypes.h b/include/Game/AI/FielderDesireTypes.h
+index 20dac4f7112a..035c8deb3706 100644
+--- a/include/Game/AI/FielderDesireTypes.h
++++ b/include/Game/AI/FielderDesireTypes.h
+@@ -39,6 +39,11 @@ enum eFielderDesireState
+     FIELDER_DESIRE_DO_NOTHING = 33,
+     FIELDER_DESIRE_STEERING = 34,
+     FIELDER_DESIRE_WALUIGI_WALL = 35,
++#if defined(MSCHARGED_TWEAKS)
++    // Port tweak "Nightmare CPU": the count of the fielder machine's states,
++    // after the tweak's own desires (36 on, which the script does not know).
++    FIELDER_DESIRE_TWEAK_END,
++#endif
+ };
+ 
+ #endif // GAME_AI_FIELDER_DESIRE_TYPES_H
+diff --git a/src/Game/AI/AiUtil.cpp b/src/Game/AI/AiUtil.cpp
+index a0245b39e9ff..1525a7da3a48 100644
+--- a/src/Game/AI/AiUtil.cpp
++++ b/src/Game/AI/AiUtil.cpp
+@@ -11,6 +11,24 @@
+ #include <arith.h>
+ #endif
+ #include "math.h"
++#if defined(MSCHARGED_TWEAKS)
++#include "Game/AI/Fielder.h"
++#include "Game/AI/Powerups.h"
++#include "Game/AI/Scripts/ScriptQuestions.h"
++#include "Game/Ball.h"
++#include "Game/Game.h"
++#include "Game/GameInfo.h"
++#include "Game/Goalie.h"
++#include "Game/InputManager.h"
++#include "Game/SAnim.h"
++#include "Game/SAnim/pnSAnimController.h"
++#include "Game/Task/FixedUpdateTask.h"
++#include "Game/Team.h"
++#include "NL/nlPrint.h"
++#include "mscharged_tweaks.h"
++#include <stdarg.h>
++#include <stdio.h>
++#endif
+ 
+ unsigned int nlRandom(unsigned int range);
+ 
+@@ -858,3 +876,535 @@ void MakeRandomDirection2D(nlVector3& direction, float length)
+ #if defined(MSCHARGED_NATIVE)
+ #undef __fabs
+ #endif
++
++#if defined(MSCHARGED_TWEAKS)
++bool IsNightmareCpuOn()
++{
++    GameInfoManager* pInfo = GameInfoManager::Instance();
++}
++
++bool IsNightmareTeam(cTeam* pTeam)
++{
++    return IsNightmareCpuOn() && UserControlledT(pTeam) == 0.0f;
++}
++
++bool IsNightmareCpu(cFielder* pFielder)
++{
++    return IsNightmareTeam(pFielder->m_pTeam) && pFielder->GetGlobalPad() == NULL;
++}
++
++static FILE* spDetailLog;
++static bool sbDetailLogFailed;
++static long snDetailLogBytes;
++static const long sDetailLogMaxBytes = 256L * 1024L * 1024L;
++
++static void WriteDetailLog(const char* format, ...)
++{
++    {
++        return;
++    }
++    va_list args;
++    va_start(args, format);
++    int nWritten = vfprintf(spDetailLog, format, args);
++    va_end(args);
++    snDetailLogBytes += nWritten > 0 ? nWritten : 0;
++}
++
++static const char* GetDetailActionName(int nAction)
++{
++    static const char* sNames[] = { "crowd riot", "deke", "electrocution", "fall", "hit", "hit react", "bomb hit react",
++        "idle turn", "late one-timer from volley", "loose ball pass", "loose ball shot", "Mega Strike",
++        "shoot to score", "one-timer", "one-touch pass from volley", "pass", "post whistle", "receive pass", "running",
++        "running pass", "running with the ball", "regular shot", "slide attack", "slide attack react", "sucked away",
++        "bomb react", "shell react", "banana react", "knockdown react", "super power", "shot windup", "burning",
++        "skillshot", "Boo skillshot", "Monty burrowed", "launched", "wait" };
++    return nAction == -1                                              ? "need action"
++        : nAction >= 0 && nAction < (int)(sizeof(sNames) / sizeof(sNames[0])) ? sNames[nAction]
++                                                                          : "?";
++}
++
++static const char* GetDetailItemName(int nType)
++{
++    static const char* sNames[] = { "green shell", "red shell", "spiny shell", "freeze shell", "banana", "Bob-omb",
++        "Chain Chomp", "mushroom", "star" };
++    return nType >= 0 && nType < (int)(sizeof(sNames) / sizeof(sNames[0])) ? sNames[nType]
++        : nType >= POWER_UP_MARIO                                       ? "super ability"
++                                                                        : "none";
++}
++
++// One player: where, facing, motion, action and animation (its rest at its
++// playback speed, 30 frames a second), the states that keep him from acting.
++static void WriteDetailPlayer(cPlayer* pPlayer)
++{
++    const nlVector3& v3Velocity = pPlayer->m_DetChar.m_v3Velocity;
++    WriteDetailLog("  %s: z %.2f, facing %.0f, velocity (%.1f, %.1f) %.1f/s", GetCarrierLabel(pPlayer),
++        pPlayer->m_DetChar.m_v3Position.z, (float)pPlayer->m_DetChar.m_aActualFacingDirection * (360.0f / 65536.0f),
++        v3Velocity.x, v3Velocity.y, nlSqrt(v3Velocity.x * v3Velocity.x + v3Velocity.y * v3Velocity.y, true));
++    cPN_SAnimController* pAnim = pPlayer->m_pCurrentAnimController;
++    if (pPlayer->m_eClassType == GOALIE)
++    {
++        WriteDetailLog(", goalie action %d", (int)((Goalie*)pPlayer)->mGoalieActionState);
++    }
++    else
++    {
++        cFielder* pFielder = (cFielder*)pPlayer;
++        WriteDetailLog(", %s, action %s, desire %d", pFielder->GetGlobalPad() != NULL ? "human" : "CPU",
++            GetDetailActionName(pFielder->m_eActionState), (int)pFielder->GetDesireState());
++        if (pFielder->IsSlideAttacking())
++        {
++            WriteDetailLog(", sliding (%s, timer %.2f s)",
++                pFielder->m_eSlideAttackState == SLIDE_ATTACK_SLIDING ? "full speed" : "slowing down",
++                pFielder->m_DetPlayer.m_tSlideAttackTimer.GetSeconds());
++        }
++        if (pFielder->m_eActionState == ACTION_HIT && pAnim != NULL && pAnim->m_pSAnim != NULL)
++        {
++            WriteDetailLog(", hit frame %.1f", pAnim->m_fTime * pAnim->m_pSAnim->m_nNumKeys);
++        }
++        if (pFielder->IsFallenDown())
++        {
++            WriteDetailLog(", down");
++        }
++        if (pFielder->IsFrozenStateActive())
++        {
++            WriteDetailLog(", frozen");
++        }
++        if (pFielder->m_DetPlayer.m_tFireTimer.GetSeconds() > 0.0f)
++        {
++            WriteDetailLog(", burning %.2f s", pFielder->m_DetPlayer.m_tFireTimer.GetSeconds());
++        }
++        if (!pFielder->mbTangible)
++        {
++            WriteDetailLog(", intangible");
++        }
++    }
++    if (pAnim != NULL && pAnim->m_pSAnim != NULL)
++    {
++        float fPlayback = pAnim->m_fPlaybackSpeedScale > 0.01f ? pAnim->m_fPlaybackSpeedScale : 1.0f;
++        WriteDetailLog(", anim %s at %.2f (%.2f s left)",
++            pAnim->m_pSAnim->m_szName != NULL ? pAnim->m_pSAnim->m_szName : "?", pAnim->get_fTime(),
++            (1.0f - pAnim->get_fTime()) * pAnim->m_pSAnim->GetDuration() / fPlayback);
++    }
++    WriteDetailLog("%s\n", g_pBall != NULL && g_pBall->GetOwner() == pPlayer ? ", has the ball" : "");
++}
++
++// The scene: the ball, every player, the items in play and held.
++static void WriteDetailScene()
++{
++    if (g_pBall != NULL)
++    {
++        const nlVector3& v3Ball = g_pBall->m_v3Position;
++        const nlVector3& v3Velocity = g_pBall->m_v3Velocity;
++        WriteDetailLog("  ball: (%.1f, %.1f, %.2f), velocity (%.1f, %.1f, %.1f) %.1f/s, charge %.2f, ", v3Ball.x,
++            v3Ball.y, v3Ball.z, v3Velocity.x, v3Velocity.y, v3Velocity.z,
++            nlSqrt(v3Velocity.x * v3Velocity.x + v3Velocity.y * v3Velocity.y, true), GetBallChargeValue(g_pBall, 0));
++        if (g_pBall->GetOwner() != NULL)
++        {
++            WriteDetailLog("held by %s\n", GetCarrierLabel(g_pBall->GetOwner()));
++        }
++        else if (g_pBall->GetPassTarget() != NULL)
++        {
++            WriteDetailLog("a pass to %s, %.2f s on its way\n", GetCarrierLabel(g_pBall->GetPassTarget()),
++                g_pBall->m_tPassTargetTimer.GetSeconds());
++        }
++        else
++        {
++            WriteDetailLog("loose\n");
++        }
++    }
++    for (int nSide = 0; nSide < 2; nSide++)
++    {
++        cTeam* pTeam = g_pTeams[nSide];
++        if (pTeam == NULL)
++        {
++            continue;
++        }
++        for (int i = 0; i < 4; i++)
++        {
++            if (pTeam->GetFielder(i) != NULL)
++            {
++                WriteDetailPlayer(pTeam->GetFielder(i));
++            }
++        }
++        if (pTeam->GetGoalie() != NULL)
++        {
++            WriteDetailPlayer(pTeam->GetGoalie());
++        }
++        WriteDetailLog("  %s holds: %s x%d, %s x%d\n", nSide == HOME ? "home" : "away",
++            GetDetailItemName(pTeam->m_ePowerupList[0].eType), pTeam->m_ePowerupList[0].nnumOfPowerups,
++            GetDetailItemName(pTeam->m_ePowerupList[1].eType), pTeam->m_ePowerupList[1].nnumOfPowerups);
++    }
++    for (int i = 0; i < 25; i++)
++    {
++        PowerupBase* pItem = g_pPowerups[i];
++        if (pItem == NULL || pItem->m_bShouldDestroy || !pItem->m_bVisible)
++        {
++            continue;
++        }
++        WriteDetailLog("  item: %s at (%.1f, %.1f, %.2f), velocity (%.1f, %.1f) %.1f/s, size %d, thrown by %s, "
++                       "target %s%s\n",
++            GetDetailItemName(pItem->m_eType), pItem->m_v3Position.x, pItem->m_v3Position.y, pItem->m_v3Position.z,
++            pItem->m_v3Velocity.x, pItem->m_v3Velocity.y,
++            nlSqrt(pItem->m_v3Velocity.x * pItem->m_v3Velocity.x + pItem->m_v3Velocity.y * pItem->m_v3Velocity.y, true),
++            (int)pItem->meSize, pItem->m_pThrower != NULL ? GetCarrierLabel(pItem->m_pThrower) : "none",
++            pItem->m_pTarget != NULL ? GetCarrierLabel(pItem->m_pTarget) : "none",
++            pItem->mtMotionFreezeTimer.m_uPackedTime != 0 ? ", stopped" : "");
++    }
++}
++
++static void WriteCarrierLog(const char* szDetail, const char* format, va_list args)
++{
++    char message[2048];
++    vsnprintf(message, sizeof(message), format, args);
++    int nFrame = GetFixedUpdateTask()->GetFrame();
++    float fTime = (float)nFrame * FixedUpdateTask::GetPhysicsUpdateTick();
++    if (spDetailLog == NULL && !sbDetailLogFailed)
++    {
++        // In logs/ beside recharged.log (the session log's folder, the working
++        // directory's), else the working directory.
++        spDetailLog = fopen("logs/nightmare-cpu-detail.log", "w");
++        if (spDetailLog == NULL)
++        {
++            spDetailLog = fopen("nightmare-cpu-detail.log", "w");
++        }
++        sbDetailLogFailed = spDetailLog == NULL;
++    }
++    WriteDetailLog("[frame %d, %.2f s] %s\n", nFrame, fTime, message);
++    if (szDetail != NULL && szDetail[0] != '\0')
++    {
++        WriteDetailLog("  details: %s\n", szDetail);
++    }
++    WriteDetailScene();
++    {
++        fflush(spDetailLog);
++    }
++}
++
++void CarrierLog(const char* format, ...)
++{
++    va_list args;
++    va_start(args, format);
++    WriteCarrierLog(NULL, format, args);
++    va_end(args);
++}
++
++void CarrierLogDetail(const char* szDetail, const char* format, ...)
++{
++    va_list args;
++    va_start(args, format);
++    WriteCarrierLog(szDetail, format, args);
++    va_end(args);
++}
++
++// "Name [home or away] (x, y)", from a small ring of buffers (a few per
++// trace).
++const char* GetCarrierLabel(cPlayer* pPlayer)
++{
++    static const char* sNames[] = { "Mario", "Bowser", "Daisy", "Donkey Kong", "Luigi", "Peach", "Waluigi", "Wario",
++        "Yoshi", "Bowser Jr.", "Diddy Kong", "Petey Piranha", "Birdo", "Hammer Bro", "Koopa", "Toad", "Boo",
++        "Dry Bones", "Monty Mole", "Shy Guy" };
++    static char sLabels[4][48];
++    static int snNext;
++    char* pLabel = sLabels[snNext];
++    snNext = (snNext + 1) % 4;
++    int nClass = pPlayer->m_DetChar.m_eCharacterClass;
++    snprintf(pLabel, sizeof(sLabels[0]), "%s [%s] (%.1f, %.1f)",
++        pPlayer->m_eClassType == GOALIE ? "goalie"
++            : nClass >= 0 && nClass < (int)(sizeof(sNames) / sizeof(sNames[0])) ? sNames[nClass]
++                                                                              : "?",
++        pPlayer->m_pTeam->m_nSide == HOME ? "home" : "away", pPlayer->m_DetChar.m_v3Position.x,
++        pPlayer->m_DetChar.m_v3Position.y);
++    return pLabel;
++}
++
++// The last action traced per side and fielder.
++static int snLoggedAction[2][4] = { { -1, -1, -1, -1 }, { -1, -1, -1, -1 } };
++
++void LogCarrierAction(cFielder* pFielder)
++{
++    int nID = pFielder->m_DetPlayer.m_ID;
++    if (nID < 0 || nID >= 4)
++    {
++        return;
++    }
++    int nAction = pFielder->m_eActionState;
++    int& nLogged = snLoggedAction[pFielder->m_pTeam->m_nSide & 1][nID];
++    int nPrevious = nLogged;
++    nLogged = nAction;
++    if (nAction == nPrevious || !IsNightmareCpu(pFielder))
++    {
++        return;
++    }
++    // The pilot's own actions are in its states' traces; only what happens
++    // to it is traced here.
++    bool bOwn = IsNightmarePilot(pFielder);
++    const char* pAction;
++    switch (bOwn && nAction != ACTION_SLIDE_ATTACK_REACT && nAction != ACTION_HIT_REACT && nAction != ACTION_FALL
++                && nAction != ACTION_KNOCKDOWN_REACT && nAction != ACTION_SHELL_REACT && nAction != ACTION_BOMB_REACT
++                && nAction != ACTION_BANANA_REACT
++            ? -1
++            : nAction)
++    {
++    case ACTION_DEKE:
++        pAction = "dekes";
++        break;
++    case ACTION_PASS:
++        pAction = "kicks a pass";
++        break;
++    case ACTION_RUNNING_PASS:
++        pAction = "chips the ball ahead";
++        break;
++    case ACTION_SHOT_WINDUP:
++        pAction = "winds up";
++        break;
++    case ACTION_REGULAR_SHOT:
++        pAction = "shoots";
++        break;
++    case ACTION_ONETIMER:
++    case ACTION_LATE_ONETIMER_FROM_VOLLEY:
++        pAction = "shoots a one-timer";
++        break;
++    case ACTION_ONETOUCH_PASS_FROM_VOLLEY:
++        pAction = "passes one-touch";
++        break;
++    case ACTION_LOOSE_BALL_PASS:
++        pAction = "passes the loose ball";
++        break;
++    case ACTION_LOOSE_BALL_SHOT:
++        pAction = "shoots the loose ball";
++        break;
++    case ACTION_MEGA_STRIKE:
++    case ACTION_SHOOT_TO_SCORE:
++        pAction = "starts a Mega Strike";
++        break;
++    case ACTION_SKILLSHOT:
++    case ACTION_BOO_SKILLSHOT:
++        pAction = "starts a skillshot";
++        break;
++    case ACTION_SLIDE_ATTACK_REACT:
++        pAction = "is slide-tackled";
++        break;
++    case ACTION_HIT_REACT:
++    case ACTION_FALL:
++    case ACTION_KNOCKDOWN_REACT:
++    case ACTION_SHELL_REACT:
++    case ACTION_BOMB_REACT:
++    case ACTION_BANANA_REACT:
++        pAction = "is knocked down";
++        break;
++    default:
++        return;
++    }
++    // With the ball or a pass on its way to him, or just without the ball
++    // after a tackle, shot or pass.
++    bool bTraced = g_pBall->m_pOwner == pFielder
++        || (g_pBall->m_pOwner == NULL && g_pBall->HasActivePassTarget() && g_pBall->GetPassTarget() == pFielder);
++    if (!bTraced && g_pBall->m_pPrevOwner != pFielder)
++    {
++        return;
++    }
++    CarrierLog("%s: %s (charge %.1f)", GetCarrierLabel(pFielder), pAction, GetBallChargeValue(g_pBall, 0));
++}
++
++// The pilot of each side: the fielder's index (0 to 3), 4 for the goalie, -1
++// for none; how long it has been the pilot.
++static int snPilot[2] = { -1, -1 };
++static float sfPilotTime[2];
++// A pilot chosen by the distance to the ball stays at least this long (a
++// change of the ball's owner or pass target switches at once).
++static const float sPilotMinHold = 0.4f;
++
++static cPlayer* GetPilotPlayer(cTeam* pTeam, int nPilot)
++{
++    if (nPilot >= 0 && nPilot < 4)
++    {
++        return pTeam->GetFielder(nPilot);
++    }
++    return nPilot == 4 ? (cPlayer*)pTeam->GetGoalie() : NULL;
++}
++
++static int GetPilotIndex(cTeam* pTeam, cPlayer* pPlayer)
++{
++    for (int i = 0; i < 4; i++)
++    {
++        if (pTeam->GetFielder(i) == pPlayer)
++        {
++            return i;
++        }
++    }
++    return pPlayer != NULL && pPlayer == (cPlayer*)pTeam->GetGoalie() ? 4 : -1;
++}
++
++// A fielder who can take over (as the human controller switch allows,
++// cPlayer::SwapController).
++static bool IsPilotAble(cFielder* pFielder)
++{
++    return pFielder != NULL && !pFielder->IsFallenDown() && !pFielder->IsStuck() && !pFielder->IsShattered();
++}
++
++static cPlayer* ChooseNightmarePilot(cTeam* pTeam, cPlayer* pCurrent, float fHeld, const char** ppReason)
++{
++    cPlayer* pOwner = g_pBall->m_pOwner;
++    if (pOwner != NULL && pOwner->m_pTeam == pTeam)
++    {
++        *ppReason = pOwner->m_eClassType == GOALIE ? "the goalie has the ball (original AI for now)" : "has the ball";
++        return pOwner;
++    }
++    if (pOwner == NULL && g_pBall->HasActivePassTarget() && g_pBall->GetPassTarget()->m_pTeam == pTeam)
++    {
++        *ppReason = "the pass goes to him";
++        return g_pBall->GetPassTarget();
++    }
++    cFielder* pBest = pTeam->GetBestBallInterceptor();
++    *ppReason = "closest to the ball (best interceptor)";
++    if (!IsPilotAble(pBest))
++    {
++        pBest = NULL;
++        *ppReason = "closest to the ball of those able to act";
++        for (int i = 0; i < 4; i++)
++        {
++            if (IsPilotAble(pTeam->GetBallInterceptFielder(i)))
++            {
++                pBest = pTeam->GetBallInterceptFielder(i);
++                break;
++            }
++        }
++    }
++    if (pCurrent != NULL && pCurrent != pBest && pCurrent->m_eClassType == FIELDER
++        && IsPilotAble((cFielder*)pCurrent) && fHeld < sPilotMinHold)
++    {
++        *ppReason = "keeps control for now";
++        return pCurrent;
++    }
++    if (pBest == NULL)
++    {
++        *ppReason = "nobody can act";
++    }
++    return pBest;
++}
++
++void UpdateNightmarePilot(cTeam* pTeam, float fDeltaT)
++{
++    int nSide = pTeam->m_nSide & 1;
++    cPlayer* pCurrent = GetPilotPlayer(pTeam, snPilot[nSide]);
++    if (!IsNightmareTeam(pTeam) || !(g_pGame->IsGameplayOrOvertime() || g_pGame->GetGameState() == GS_KICKOFF))
++    {
++        if (pCurrent != NULL)
++        {
++            CarrierLog("pilot [%s]: none (%s)", nSide == HOME ? "home" : "away",
++                IsNightmareTeam(pTeam) ? "not gameplay" : "not a team the tweak plays");
++        }
++        snPilot[nSide] = -1;
++        sfPilotTime[nSide] = 0.0f;
++        return;
++    }
++    if (pCurrent != NULL)
++    {
++        sfPilotTime[nSide] += fDeltaT;
++    }
++
++    const char* pReason = "";
++    cPlayer* pNext = ChooseNightmarePilot(pTeam, pCurrent, sfPilotTime[nSide], &pReason);
++    if (pNext == pCurrent)
++    {
++        return;
++    }
++
++    // The trace: who takes over and why, the ball, and how soon each fielder
++    // reaches it; not when the ball or a pass decides (the new pilot's own
++    // trace shows it).
++    if (pNext != NULL && pNext->m_eClassType == FIELDER
++        && (pNext == g_pBall->m_pOwner || (g_pBall->m_pOwner == NULL && g_pBall->HasActivePassTarget())))
++    {
++        snPilot[nSide] = GetPilotIndex(pTeam, pNext);
++        sfPilotTime[nSide] = 0.0f;
++        return;
++    }
++    char szBall[96];
++    cPlayer* pOwner = g_pBall->m_pOwner;
++    if (pOwner != NULL)
++    {
++        snprintf(szBall, sizeof(szBall), "with %s", GetCarrierLabel(pOwner));
++    }
++    else if (g_pBall->HasActivePassTarget())
++    {
++        snprintf(szBall, sizeof(szBall), "(%.1f, %.1f) passed to %s", g_pBall->m_v3Position.x,
++            g_pBall->m_v3Position.y, GetCarrierLabel(g_pBall->GetPassTarget()));
++    }
++    else
++    {
++        snprintf(szBall, sizeof(szBall), "loose at (%.1f, %.1f)", g_pBall->m_v3Position.x, g_pBall->m_v3Position.y);
++    }
++    char szReach[320];
++    int nLength = 0;
++    szReach[0] = '\0';
++    for (int i = 0; i < 4 && nLength < (int)sizeof(szReach); i++)
++    {
++        cFielder* pFielder = pTeam->GetFielder(i);
++        nLength += snprintf(szReach + nLength, sizeof(szReach) - nLength, "%s%s %.2f s%s", i > 0 ? ", " : "",
++            GetCarrierLabel(pFielder), pTeam->mfBallInTimes[pFielder->m_DetPlayer.m_ID],
++            IsPilotAble(pFielder) ? "" : " (cannot act)");
++    }
++    CarrierLog("pilot [%s]: %s -> %s: %s; ball %s; reaches the ball in: %s", nSide == HOME ? "home" : "away",
++        pCurrent != NULL ? GetCarrierLabel(pCurrent) : "none", pNext != NULL ? GetCarrierLabel(pNext) : "none",
++        pReason, szBall, szReach);
++    snPilot[nSide] = GetPilotIndex(pTeam, pNext);
++    sfPilotTime[nSide] = 0.0f;
++}
++
++cPlayer* GetNightmarePilot(cTeam* pTeam)
++{
++    return pTeam != NULL ? GetPilotPlayer(pTeam, snPilot[pTeam->m_nSide & 1]) : NULL;
++}
++
++bool IsNightmarePilot(cFielder* pFielder)
++{
++    if (!IsNightmareCpu(pFielder))
++    {
++        return false;
++    }
++    cPlayer* pOwner = g_pBall->m_pOwner;
++    if (pOwner != NULL)
++    {
++        if (pOwner->m_pTeam == pFielder->m_pTeam)
++        {
++            return pOwner == pFielder;
++        }
++    }
++    else if (g_pBall->HasActivePassTarget() && g_pBall->GetPassTarget()->m_pTeam == pFielder->m_pTeam)
++    {
++        return g_pBall->GetPassTarget() == pFielder;
++    }
++    return GetNightmarePilot(pFielder->m_pTeam) == pFielder;
++}
++
++bool IsNightmarePilotShown(cPlayer* pPlayer, float* pTime)
++{
++    cTeam* pTeam = pPlayer->m_pTeam;
++    if (pTeam == NULL || snPilot[pTeam->m_nSide & 1] < 0 || GetNightmarePilot(pTeam) != pPlayer)
++    {
++        return false;
++    }
++    if (pTime != NULL)
++    {
++        *pTime = sfPilotTime[pTeam->m_nSide & 1];
++    }
++    return true;
++}
++
++static int snNightmareLevel[2] = { 5, 5 };
++
++void SetNightmareLevel(int nSide, int nLevel)
++{
++    snNightmareLevel[nSide & 1] = nLevel < 1 ? 1 : (nLevel > 5 ? 5 : nLevel);
++}
++
++int GetNightmareLevel(cTeam* pTeam)
++{
++    return pTeam != NULL ? snNightmareLevel[pTeam->m_nSide & 1] : 5;
++}
++
++int GetNightmareLevelsBelowTop(cTeam* pTeam)
++{
++    return 5 - GetNightmareLevel(pTeam);
++}
++#endif
+diff --git a/src/Game/AI/FielderDesireMachine.cpp b/src/Game/AI/FielderDesireMachine.cpp
+index 53a6c00d7b56..34d1fe20a2d2 100644
+--- a/src/Game/AI/FielderDesireMachine.cpp
++++ b/src/Game/AI/FielderDesireMachine.cpp
+@@ -47,14 +47,21 @@ inline cFielder* FielderDesireMachine::GetFielder() const
+     return static_cast<cFielder*>(mAIContext->mData.pPlayer);
+ }
+ 
++#if defined(MSCHARGED_TWEAKS)
++// Port tweak "Nightmare CPU": its own states too (FielderDesireTypes.h).
++static const int sFielderDesireStateCount = FIELDER_DESIRE_TWEAK_END;
++#else
++static const int sFielderDesireStateCount = 36;
++#endif
++
+ /**
+  * Offset/Address/Size: 0x0 | 0x800D4E2C | size: 0x4C
+  */
+ FielderDesireMachine::FielderDesireMachine()
+ #if defined(MSCHARGED_NATIVE)
+-    : ScriptMachine(36, true, 0, 0)
++    : ScriptMachine(sFielderDesireStateCount, true, 0, 0)
+ #else
+-    : ScriptMachine(36, true, false, 0)
++    : ScriptMachine(sFielderDesireStateCount, true, false, 0)
+ #endif
+ {
+ }
+@@ -250,6 +257,12 @@ void FielderDesireMachine::Update(float deltaTime)
+         ActivateConcurrentState(this, FIELDER_DESIRE_USE_POWERUP, &params, false);
+     }
+ 
++#if defined(MSCHARGED_TWEAKS)
++    // Port tweak "Nightmare CPU": the actions of a ball carrier it plays are
++    // traced.
++    LogCarrierAction(GetFielder());
++#endif
++
+     ScriptMachine::Update(deltaTime);
+     if (GetFielder()->m_eActionState == ACTION_NEED_ACTION)
+     {
+diff --git a/src/Game/GameInfo.cpp b/src/Game/GameInfo.cpp
+index 54ba2ffd283b..6db038308854 100644
+--- a/src/Game/GameInfo.cpp
++++ b/src/Game/GameInfo.cpp
+@@ -12,6 +12,7 @@
+ #include "Game/main.h"
+ #include "mscharged_tweaks.h"
+ #if defined(MSCHARGED_TWEAKS)
++#include "Game/AI/AiUtil.h"
+ #include "Game/Team.h"
+ #include "mscharged_competitive.h"
+ #endif
+@@ -558,6 +559,22 @@ void GameInfoManager::ApplyDifficultySettings()
+     {
+         mCurrentDifficulty[1 - GetTrainingSide()] = DifficultyMap[mscharged_tweak_training_away_skill()][1];
+     }
++    // Port tweak "Nightmare CPU": a CPU side's chosen skill becomes the tweak's
++    // level (how precise its own moves are); the game's AI plays it at skill 5
++    // (Difficulty4.ini, Difficult 1). A human's side (7) is unchanged.
++    if (IsNightmareCpuOn())
++    {
++        for (int i = 0; i < 2; i++)
++        {
++            if (mCurrentDifficulty[i] != 7)
++            {
++                SetNightmareLevel(i, mCurrentDifficulty[i]);
++                    i == 0 ? "home" : "away", mCurrentDifficulty[i] < 1 ? 1 : mCurrentDifficulty[i],
++                    mCurrentDifficulty[i]);
++                mCurrentDifficulty[i] = 5;
++            }
++        }
++    }
+ #endif
+ }
+ 
+diff --git a/src/Game/Render/Indicators.cpp b/src/Game/Render/Indicators.cpp
+index c570c01ca5d8..84ef2b44335d 100644
+--- a/src/Game/Render/Indicators.cpp
++++ b/src/Game/Render/Indicators.cpp
+@@ -201,6 +201,17 @@ int GetIndicatorControllerIndex(cPlayer* pCharacter, bool* pSameMachine)
+         index = pCharacter->GetLocalControllerPad()->m_padIndex;
+     }
+     *pSameMachine = true;
++#if defined(MSCHARGED_TWEAKS)
++    // Port tweak "Nightmare CPU": the character the tweak controls shows the
++    // number after the other team's humans (2, or 3 behind two of them),
++    // faded like an online opponent's.
++    if (index == -1 && IsNightmarePilotShown(pCharacter, NULL))
++    {
++        int nHumans = pCharacter->m_pTeam->GetOtherTeam()->GetNumAssignedControllers();
++        *pSameMachine = false;
++        return nHumans < 1 ? 1 : (nHumans > 3 ? 3 : nHumans);
++    }
++#endif
+     return index;
+ }
+ 
+@@ -451,6 +462,15 @@ static void UpdateAndRenderPlayerIndicators(float)
+ 
+         float switchScale
+             = ((cPlayer*)g_pCharacters[i])->m_DetPlayer.m_UserControlledTime;
++#if defined(MSCHARGED_TWEAKS)
++        // Port tweak "Nightmare CPU": its pilot's marker grows in on a switch
++        // like a human's.
++        float fPilotTime;
++        if (!sameMachine && IsNightmarePilotShown((cPlayer*)g_pCharacters[i], &fPilotTime))
++        {
++            switchScale = fPilotTime;
++        }
++#endif
+         if (switchScale < 0.5f)
+         {
+             switchScale = (0.5f - switchScale) / 0.5f;
+diff --git a/src/Game/Team.cpp b/src/Game/Team.cpp
+index 938ffd036414..49ce4fe8faf8 100644
+--- a/src/Game/Team.cpp
++++ b/src/Game/Team.cpp
+@@ -1395,6 +1395,11 @@ void cTeam::Update(float fDeltaT)
+     }
+ 
+     UpdateTeamAI(fDeltaT);
++#if defined(MSCHARGED_TWEAKS)
++    // Port tweak "Nightmare CPU": the one character the tweak controls
++    // (AiUtil.h), chosen before the characters update.
++    UpdateNightmarePilot(this, fDeltaT);
++#endif
+     UpdateShotScore();
+     UpdateTeamCaptainChant(this);
+ }
