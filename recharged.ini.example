@@ -115,11 +115,13 @@ mute = false
 [controls]
 # Who plays: keyboard (keyboard & mouse), remote1-remote4 (the Wii Remote in
 # that DolphinBar slot), remote-<Bluetooth address> (a Wii Remote paired over
-# Bluetooth, e.g. remote-9ce635c69076; the launcher lists connected ones),
+# Bluetooth, e.g. remote-9ce635c69076; the game lists connected ones),
 # gamepad1-gamepad4 (the n-th connected Xbox, PlayStation or other standard
 # gamepad, played as Wii Remote + Nunchuk) or off. Players fill in order and
-# each device plays once. Controllers missing when the game starts are left
-# out and the others close up in order.
+# each device plays once. Controllers missing when the game starts join when
+# they connect; the connected ones close up from player 1. A Wii Remote or
+# gamepad that is not listed takes the next free player when it connects; while
+# keyboard plays alone (as below) it takes player 1 and keyboard player 2.
 player1 = keyboard
 player2 = off
 player3 = off
@@ -128,9 +130,9 @@ player4 = off
 # points for it (left click A, right click B); the controller keeps working.
 mouse_pointer = true
 # Windows, continuous scanning: connect a Wii Remote over Bluetooth when you
-# press 1+2 on it, while the launcher's Controls page is open and during a game
+# press 1+2 on it, while the game's Bluetooth page is open and during a game
 # while a player's Remote has dropped out; its red SYNC button pairs it for
-# good, as Sync on the Controls page does: it then connects with any button.
+# good, as Sync on that page does: it then connects with any button.
 bluetooth_search = true
 # Rumble on Wii Remotes and gamepads; how strongly gamepads rumble (0-100).
 rumble = true
@@ -152,7 +154,10 @@ gamepad4_profile = Default
 [keyboard]
 # Keys of the keyboard & mouse Wii Remote: one or two SDL key names per
 # action, separated by |; Mouse Middle, Mouse 4 and Mouse 5 (the side
-# buttons) can take a key's place. Change them on the launcher's Controls page.
+# buttons) can take a key's place. Change them in the game: Settings > Controls.
+# The names are the key positions on a US keyboard, so the file works with
+# every layout; the game shows your layout's names (on a
+# German keyboard, Z is the key labeled Y).
 a = Return | Space
 b = Escape | Backspace
 one = Z
@@ -203,8 +208,8 @@ game_options = F2
 show_hud = true
 panel_hint = true
 
-# Gamepad profiles ([gamepad_profile1] to [gamepad_profile16]), made on the
-# launcher's Controls page: a unique name (not that of a built-in profile,
+# Gamepad profiles ([gamepad_profile1] to [gamepad_profile16]), made in the
+# game's Settings > Controls: a unique name (not that of a built-in profile,
 # such as Default or Classic 1.1) and one to three SDL
 # gamepad inputs per action, separated by |: a, b, x, y (bottom, right, left,
 # top face button), start, back, guide, leftshoulder, rightshoulder,
@@ -227,7 +232,7 @@ panel_hint = true
 # the picture). recenter_pointer: the input that centres the gyro pointer.
 # controller: the controllers the profile is made for, xbox (Xbox and
 # PlayStation, whose buttons sit in the same places), nintendo or gamecube;
-# the launcher offers a gamepad the profiles of its kind.
+# the game offers a gamepad the profiles of its kind.
 # [gamepad_profile1]
 # name = Southpaw
 # a = a
@@ -263,6 +268,9 @@ panel_hint = true
 # skip_intro: start at the main menu (no notices, logo, intro or title screen).
 # fast_menus: skip menu transitions, also in the pause menu and on the
 # screens after a match (matches, movies and credits unchanged).
+# stats_first: after a VS or online match, the newspaper opens on its last
+# page, the match stats (POST MATCH SUMMARY); scrolling up shows the result
+# pages before it.
 # no_mega_strikes: Mega Strikes off for both teams; Skillshots stay (Strikers
 # 101 lessons keep their own rules).
 # unlock_all: all characters, stadiums and cheats; the save is not changed.
@@ -324,6 +332,7 @@ panel_hint = true
 # giant: giant_banana).
 skip_intro = false
 fast_menus = false
+stats_first = false
 no_mega_strikes = false
 unlock_all = false
 cpu_vs_cpu = false
@@ -399,6 +408,9 @@ test_build = 0
 # Show the menu or match you are in as your Discord status, while the Discord
 # app runs on this computer.
 rich_presence = true
+# In the game's RANKED search and draft, show the players' Discord pictures in
+# place of their Miis (on your screen only: your opponent chooses for theirs).
+pictures = true
 # For testing only: the Discord application to show it under instead of this
 # build's own (its ID from the Discord Developer Portal; public, not a secret).
 # application_id =
@@ -414,10 +426,6 @@ rich_presence = true
 # rollback = true
 # rollback_test = false
 # rollback_log =
-# wii_online = true puts WII ONLINE (LEGACY), the game's own online menu
-# (its friend codes, ranked matches and rankings), back on PLAY ONLINE, the
-# main menu's globe. Off by default; saving never writes it.
-# wii_online = false
 # Competitive play: the address of a Recharged WFC server's profile service
 # (https://, or http:// for a test server on this computer or network).
 # Players sign in to it with Discord or a Mii on the launcher's Online pages,

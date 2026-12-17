@@ -54,10 +54,14 @@ struct Settings
     // the display keeps its own resolution.
     std::string fullscreen_resolution = "desktop";
     bool vsync = true;
+#if defined(__SWITCH__)
+    std::string frame_rate = "60";
+#else
     // display.frame_rate: original, display, unlimited or 30-1000 frames per
     // second (bootstrap/frame_rate.h). Above the original the host paces and
     // presents every frame; the game keeps its own speed.
     std::string frame_rate = "original";
+#endif
     // display.background_throttle: at most display.background_frame_rate
     // (15, 30 or 60) frames per second while the game's window is minimized
     // or another window has the focus; the full rate again at once on return.
@@ -91,7 +95,11 @@ struct Settings
     // the game module skips purely decorative work (crowd, world NPCs, ambient
     // effects, bloom, heat distortion, depth of field, stadium shadow volumes);
     // the 3D render size stays as chosen.
+#if defined(__SWITCH__)
+    bool performance_mode = true;
+#else
     bool performance_mode = false;
+#endif
     // display.antialiasing: off, fxaa, 4x (multisampling of the game's frame),
     // 4x_fxaa or 4x_ssaa (supersampling); see kAntialiasingChoices.
 #if defined(__SWITCH__)
@@ -276,6 +284,10 @@ struct Settings
     // discord.rich_presence: show what is being played as the Discord status
     // (issue #71), when the Discord app runs on this computer.
     bool discord_status = true;
+    // discord.pictures: the rows of the game's RANKED search and draft show
+    // the players' Discord pictures in place of their Miis (for this player
+    // only: what the opponent sees is theirs to choose).
+    bool discord_pictures = true;
     // discord.application_id: the Discord application to show it under
     // instead of the build's own (testing; the ID is public, not a secret).
     // Read only: saving never writes it.
@@ -327,10 +339,6 @@ struct Settings
     bool rollback = true;
     bool rollback_test = false;
     std::string rollback_log;
-    // [online] wii_online: PLAY ONLINE (the main menu's globe) has WII ONLINE
-    // (LEGACY), the game's own online menu. Off by default (issue #190); only
-    // the file turns it on, and saving never writes it.
-    bool wii_online = false;
     // gameplay.super_team_side: the team the Super Team tweak dresses as
     // robots: away, home or both.
     std::string super_team_side = "away";

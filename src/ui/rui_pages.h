@@ -28,12 +28,12 @@ enum class PageId
     Gameplay,    // Recharged's gameplay options, by category
     Settings,    // the display (the game's match camera first), the sound, the controllers, the rest
     Quit,        // QUIT RECHARGED: are you sure?
-    Online,      // the hub: the player's set, PLAY, PROFILE, LEADERBOARD (and WII ONLINE from the main menu, opt-in)
+    Online,      // the hub: the player's set, PLAY, PROFILE, LEADERBOARD, TOURNAMENT
     Play,        // RANKED MATCH, PRIVATE MATCH (and REMATCH <name> after a set)
     Rematch,     // the last set this game played, asked for again
     Friends,     // PRIVATE MATCH: all of the friends, FIND A PLAYER, the last opponents of a set
     Random,      // the search for an opponent, Do not disturb
-    Profile,     // the player, their records and all their friends
+    Profile,     // the player, their title, their records and all their friends
     Player,      // one player (the page's key): challenge, friend
     Setup,       // a challenge's rules (key: the player's), or a search's ("search")
     Ranked,      // Play RANKED, the player's place this season and today
@@ -46,6 +46,15 @@ enum class PageId
     Bracket,     // the tournament's bracket (the player's pool)
     Training,    // a training match's options (the pause menu's TRAINING OPTIONS)
     FindPlayer,  // FIND A PLAYER: a name typed, the players found, each to their page
+    Controller,  // the controller that plays as a player (key: the player, "0"-"3")
+    Bluetooth,   // Wii Remotes over Bluetooth (Windows): Sync, search, forget
+    Keys,        // the keyboard & mouse keys, by action, each to its own page
+    Key,         // an action's keys (key: its kKeyActions index): each waits for a new one
+    Gamepad,     // a gamepad's profile (key: the gamepad, "0"-"3"): sticks, dead zones, gyro
+    PadProfile,  // its own profile (key: the gamepad): rename, delete
+    PadButtons,  // a gamepad's buttons (key: the gamepad), by Wii action, each to its own page
+    PadAction,   // an action's gamepad inputs (key: gamepad * kPadActionGroup + action): each waits for a press
+    Titles,      // the player's title on mariostrikers.gg: those they can pick
 };
 
 // The categories of Settings (also where the pause menu's Audio and Visual
@@ -121,10 +130,6 @@ struct PageModel
     GameValues game;
     bool front_end = false;  // the game's menus, not a match
     bool credits = false;    // the game's Credits can be reached (its Options or its main menu shown)
-    bool from_wheel = false; // the ONLINE hub opened from the main menu's globe: WII ONLINE goes on there
-    // [online] wii_online: the hub from the globe has WII ONLINE (LEGACY), the
-    // game's own online menu (off by default, issue #190).
-    bool wii_online = false;
     // Where TOURNAMENT (and a tournament set's TROPHY ROOM) goes from where
     // the game is now, the same whichever way the ONLINE hub opened (the
     // globe, F1 or HOME; issue #192).
@@ -169,6 +174,15 @@ struct PageState
         std::string typed, looked_for;
         double changed = 0.0;
     } find;
+    // A gamepad's PROFILE page: the name as typed (the profile's when the
+    // page opens), the frame it was last drawn in (ImGui's count) and
+    // whether DELETE was pressed once.
+    struct PadProfile
+    {
+        std::string typed;
+        int drawn = -1;
+        bool confirm = false;
+    } pad_profile;
 };
 
 // What the player did on a page this frame.
@@ -183,7 +197,6 @@ struct PageActions
     std::string open_key;       // its key (a player's)
     int open_category = 0;      // its category to show first
     bool credits = false;       // the game's Credits (the front end's Options)
-    bool wii_online = false;    // the game's own online, as its main menu's globe
     bool tournament = false;    // TOURNAMENT: into the trophy room
     bool tournament_own = false; // with `tournament`: on the player's own TOURNAMENT (their set's card)
     bool tournament_ready = false; // the tournament's READY (or its take-back, when you_ready)
@@ -208,7 +221,8 @@ std::string PageTitle(PageId id, const std::string& key, const PageModel& model)
 std::vector<std::string> PageCategories(PageId id, const PageModel& model);
 // Whether it is shown in the wide TV (those with categories, and the long ones).
 bool PageWide(PageId id);
-// Whether it takes text from the keyboard (FIND A PLAYER's name): Input::typed
+// Whether it takes text from the keyboard (FIND A PLAYER's name, a gamepad
+// profile's): Input::typed
 // and erase, and its keys don't go back or switch categories.
 bool PageTakesText(PageId id);
 // Whether its TV is as short as its items (a question, the match menu), with

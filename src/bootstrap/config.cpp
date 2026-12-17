@@ -123,6 +123,7 @@ Values Encode(const Settings& s)
             {"replays.results_stats", s.replays_results_stats ? "true" : "false"},
             {"replays.results_motion", s.replays_results_motion ? "true" : "false"},
             {"discord.rich_presence", s.discord_status ? "true" : "false"},
+            {"discord.pictures", s.discord_pictures ? "true" : "false"},
             {"mods.texture_packs", s.texture_packs ? "true" : "false"}, {"mods.texture_folder", s.texture_folder},
             {"mods.texture_pack_order", s.texture_pack_order}, {"mods.texture_packs_off", s.texture_packs_off},
             {"mods.dump_textures", s.dump_textures ? "true" : "false"}};
@@ -447,6 +448,7 @@ Settings Decode(const Values& values, bool builtin = false)
     boolean("replays.results_stats", s.replays_results_stats);
     boolean("replays.results_motion", s.replays_results_motion);
     boolean("discord.rich_presence", s.discord_status);
+    boolean("discord.pictures", s.discord_pictures);
     if (const auto it = values.find("discord.application_id"); it != values.end() && !it->second.empty())
     {
         const auto& id = it->second;
@@ -494,7 +496,6 @@ Settings Decode(const Values& values, bool builtin = false)
     };
     create_id("online.mii", s.online_mii);
     boolean("online.rollback_test", s.rollback_test);
-    boolean("online.wii_online", s.wii_online);
     if (const auto it = values.find("online.rollback_log"); it != values.end()) s.rollback_log = it->second;
     if (s.rollback_log.find_first_of("\r\n") != std::string::npos || s.rollback_log.find('\0') != std::string::npos)
         throw std::runtime_error("Invalid configuration: online.rollback_log contains a line break or NUL");

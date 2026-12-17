@@ -74,7 +74,8 @@ target_link_libraries(charged_image_library PUBLIC charged_host charged_json)
 # Match presets: named match settings in files, written into the game save (the Matches page).
 # How many players are online on the WFC server, and the server's message,
 # for the Play page.
-add_library(charged_players_online STATIC src/launcher/players_online.cpp src/launcher/server_message.cpp)
+add_library(charged_players_online STATIC src/launcher/players_online.cpp src/launcher/server_message.cpp
+    src/launcher/live_games.cpp)
 target_include_directories(charged_players_online PUBLIC src)
 target_compile_features(charged_players_online PUBLIC cxx_std_17)
 target_link_libraries(charged_players_online PUBLIC charged_http PRIVATE charged_json)
@@ -84,11 +85,24 @@ target_include_directories(charged_launcher_texture_packs PUBLIC src)
 target_compile_features(charged_launcher_texture_packs PUBLIC cxx_std_17)
 target_link_libraries(charged_launcher_texture_packs PUBLIC charged_texture_packs PRIVATE charged_texts)
 # The Replays page's match stats: what a replay's stats show and the game's
-# pictures of the captains and sidekicks from the player's disc.
+# pictures of the captains and sidekicks from the player's disc. XXH64 names
+# them in HD texture packs: the pinned xxHash, unless Aurora's build
+# (cmake/AuroraHost.cmake) added it already.
+if(NOT TARGET xxHash::xxhash)
+    mscharged_prepare_dependency(xxhash MSCHARGED_XXHASH_PREPARED)
+    function(mscharged_add_xxhash)
+        set(BUILD_SHARED_LIBS OFF)
+        set(XXHASH_BUILD_XXHSUM OFF)
+        add_subdirectory("${MSCHARGED_XXHASH_PREPARED}/cmake_unofficial" "${CMAKE_CURRENT_BINARY_DIR}/extern/xxhash"
+            EXCLUDE_FROM_ALL)
+        add_dependencies(xxhash verify_prepared)
+    endfunction()
+    mscharged_add_xxhash()
+endif()
 add_library(charged_match_report STATIC src/launcher/match_report.cpp src/launcher/game_pictures.cpp)
 target_include_directories(charged_match_report PUBLIC src)
 target_compile_features(charged_match_report PUBLIC cxx_std_17)
-target_link_libraries(charged_match_report PUBLIC charged_match_replays)
+target_link_libraries(charged_match_report PUBLIC charged_match_replays PRIVATE xxHash::xxhash)
 if(BUILD_TESTING)
     add_executable(match_report_tests tests/match_report.cpp)
     target_link_libraries(match_report_tests PRIVATE charged_match_report)
@@ -209,6 +223,12 @@ add_custom_command(TARGET mscharged POST_BUILD
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/flags/README.md"
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/flags/LICENSE-flag-icons"
             "$<TARGET_FILE_DIR:mscharged>/assets/flags"
+    # The rank icons of mariostrikers.gg's ladder, in the launcher.
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "$<TARGET_FILE_DIR:mscharged>/assets/ranks"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/ranks/ranks.png"
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/ranks/README.md"
+            "$<TARGET_FILE_DIR:mscharged>/assets/ranks"
     VERBATIM)
 # Resource edits must refresh the copied files even without a C++ source edit.
 set_property(TARGET mscharged APPEND PROPERTY LINK_DEPENDS
@@ -226,6 +246,8 @@ set_property(TARGET mscharged APPEND PROPERTY LINK_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/flags/flags.png"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/flags/README.md"
     "${CMAKE_CURRENT_SOURCE_DIR}/assets/flags/LICENSE-flag-icons"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/ranks/ranks.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/ranks/README.md"
     "${MSCHARGED_IMGUI_PREPARED}/misc/fonts/Roboto-Medium.ttf"
     "${MSCHARGED_AURORA_PREPARED}/assets/aurora.png")
 
@@ -236,10 +258,12 @@ if(BUILD_TESTING)
         ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_RENDER_DRIVER=software" TIMEOUT 30)
     # The Online player profile page with made-up states: signed out (with
     # Welcome back), Create, Import, Finish, a profile (renaming it, Switch
-    # profile asked, Discord's own profile found), the Mii editor (a Mii's
+    # profile asked, a Discord player's with their mariostrikers.gg rank and
+    # title, Discord's own profile found), the Mii editor (a Mii's
     # face, its hair, Create's new Mii's), a Discord player's.
     foreach(preview IN ITEMS preview-welcome preview-profile-create preview-profile-import preview-profile-finish
-            preview-mii-profile-rename preview-mii-profile-signout preview-discord-choice preview-mii-editor
+            preview-mii-profile-rename preview-mii-profile-signout preview-mii-profile-discord
+            preview-mii-profile-discord-unranked preview-discord-choice preview-mii-editor
             preview-mii-editor-hair preview-mii-new-editor preview)
         add_test(NAME launcher_smoke_${preview}
             COMMAND mscharged --smoke-test --config "${CMAKE_CURRENT_BINARY_DIR}/launcher-test-missing.ini")
@@ -268,6 +292,10 @@ if(BUILD_TESTING)
     target_link_libraries(launcher_players_online_tests PRIVATE charged_players_online)
     add_test(NAME launcher_players_online COMMAND launcher_players_online_tests)
     set_tests_properties(launcher_players_online PROPERTIES TIMEOUT 60)
+    add_executable(launcher_live_games_tests tests/launcher_live_games.cpp)
+    target_link_libraries(launcher_live_games_tests PRIVATE charged_players_online)
+    add_test(NAME launcher_live_games COMMAND launcher_live_games_tests)
+    set_tests_properties(launcher_live_games PROPERTIES TIMEOUT 60)
     add_executable(launcher_server_message_tests tests/launcher_server_message.cpp)
     target_link_libraries(launcher_server_message_tests PRIVATE charged_players_online)
     add_test(NAME launcher_server_message COMMAND launcher_server_message_tests)

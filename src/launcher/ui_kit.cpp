@@ -19,6 +19,7 @@ namespace
 {
 float g_ui = 1.0f;
 Fonts g_fonts;
+ui::TextGlows* g_text_glows = nullptr; // SetTextGlows'
 
 ImVec2 Add(ImVec2 a, ImVec2 b) { return {a.x + b.x, a.y + b.y}; }
 ImVec2 Sub(ImVec2 a, ImVec2 b) { return {a.x - b.x, a.y - b.y}; }
@@ -345,6 +346,27 @@ void DrawIcon(ImDrawList* draw, Icon icon, ImVec2 c, float s, ImU32 color)
         draw->AddRectFilled(p(-0.11f, -0.36f), p(0.11f, 0.36f), color, 0.04f * s);
         draw->AddRectFilled(p(0.18f, -0.14f), p(0.40f, 0.36f), color, 0.04f * s);
         draw->AddRectFilled(p(-0.46f, 0.42f), p(0.46f, 0.48f), color);
+        break;
+    case Icon::Live:
+    {
+        // Broadcasting (games watched live): a dot with two waves each side.
+        draw->AddCircleFilled(c, 0.11f * s, color);
+        for (const float r : {0.27f, 0.45f})
+        {
+            draw->PathArcTo(c, r * s, IM_PI * 0.72f, IM_PI * 1.28f, 10);
+            draw->PathStroke(color, 0, t);
+            draw->PathArcTo(c, r * s, -IM_PI * 0.28f, IM_PI * 0.28f, 10);
+            draw->PathStroke(color, 0, t);
+        }
+        break;
+    }
+    case Icon::Eye:
+        // Spectators: an eye, its lids two arcs, and the pupil.
+        draw->PathArcTo(p(0.0f, 0.42f), 0.62f * s, IM_PI * 1.237f, IM_PI * 1.763f, 14);
+        draw->PathStroke(color, 0, t);
+        draw->PathArcTo(p(0.0f, -0.42f), 0.62f * s, IM_PI * 0.237f, IM_PI * 0.763f, 14);
+        draw->PathStroke(color, 0, t);
+        draw->AddCircleFilled(c, 0.14f * s, color);
         break;
     case Icon::Lock:
         // A padlock (rules that stay as they are): the shackle over its body.
@@ -710,22 +732,16 @@ void TextColored(ImFont* font, const ImVec4& color, const char* text)
     ImGui::PopFont();
 }
 
-void TextGlowing(ImFont* font, const ImVec4& color, const ImVec4& glow, const char* text)
+void SetTextGlows(ui::TextGlows* glows) { g_text_glows = glows; }
+
+void DrawLabelGlowing(ImDrawList* draw, ImFont* font, ImVec2 position, ImU32 color, ImU32 glow, const char* text)
 {
-    // The glow: the text about itself in two rings, the outer one fainter.
-    ImGui::PushFont(font);
-    ImDrawList* draw = ImGui::GetWindowDrawList();
-    const ImVec2 at = ImGui::GetCursorScreenPos();
-    for (const auto& [radius, part] : {std::pair{1.0f, 0.55f}, std::pair{2.2f, 0.22f}})
-        for (int n = 0; n < 8; ++n)
-        {
-            const float angle = float(n) * 0.7853982f;
-            draw->AddText({at.x + std::cos(angle) * radius, at.y + std::sin(angle) * radius},
-                          ImGui::GetColorU32(ImVec4(glow.x, glow.y, glow.z, glow.w * part)), text);
-        }
-    ImGui::PopFont();
-    TextColored(font, color, text);
+    const float pixels = FontSize(font);
+    if (g_text_glows) g_text_glows->Draw(draw, font, pixels, position, 0.0f, text, glow);
+    else ui::DrawRingGlow(draw, font, pixels, position, 0.0f, text, glow);
+    DrawLabel(draw, font, position, color, text);
 }
+
 
 void TextWrappedColored(ImFont* font, const ImVec4& color, const char* text)
 {

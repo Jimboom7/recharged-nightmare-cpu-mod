@@ -1,6 +1,7 @@
 #pragma once
 
 #include "imgui.h"
+#include "ui/text_glow.h"
 
 #include <initializer_list>
 #include <vector>
@@ -70,7 +71,7 @@ enum class Icon
     None, Play, Disc, Display, Audio, Keyboard, Sliders, Info, Folder, Check, Warning, Error, Refresh, Mouse,
     Gamepad, Copy, Link, Target, Back, GitHub, Download, Flask, Tag, Trophy, Gear, Close, Up, Down, Archive, More,
     Heart, Bug, Layers, Bulb, Code, Person, Pitch, Clipboard, Medal, Chat, Bracket, Podium, Dice, Paint, Lock,
-    Stats
+    Stats, Live, Eye
 };
 void DrawIcon(ImDrawList* draw, Icon icon, ImVec2 center, float size, ImU32 color);
 
@@ -79,8 +80,13 @@ float Animate(ImGuiID id, bool target, float speed = 10.0f);
 
 void TextColored(ImFont* font, const ImVec4& color, const char* text);
 void TextWrappedColored(ImFont* font, const ImVec4& color, const char* text);
-// Text glowing in `glow` about it (as a mariostrikers.gg title).
-void TextGlowing(ImFont* font, const ImVec4& color, const ImVec4& glow, const char* text);
+// The glows DrawLabelGlowing draws with (the launcher's, with its renderer),
+// or nullptr; they must outlive their use.
+void SetTextGlows(ui::TextGlows* glows);
+// DrawLabel glowing in `glow` about it (as a mariostrikers.gg title): a
+// Gaussian blur through the glows SetTextGlows gave, or rings of the text
+// without them.
+void DrawLabelGlowing(ImDrawList* draw, ImFont* font, ImVec2 position, ImU32 color, ImU32 glow, const char* text);
 void DrawLabel(ImDrawList* draw, ImFont* font, ImVec2 position, ImU32 color, const char* text);
 void DrawLabelShadowed(ImDrawList* draw, ImFont* font, ImVec2 position, ImU32 color, const char* text,
                       float shadow = 2.0f);

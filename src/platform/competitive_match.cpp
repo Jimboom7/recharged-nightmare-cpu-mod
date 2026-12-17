@@ -23,13 +23,17 @@
 // The game shows its players by their Mii names (10 characters, also what
 // the network carries). During a set, its two players' rows on the RANKED
 // search and draft screen show their profile names instead
-// (charged_configure_display_names, tweak patch 0059), made to fit the row.
+// (charged_configure_display_names, tweak patch 0059), made to fit the row;
+// RANKED's outside a set show the players' Discord usernames, the opponent's
+// once the draft has their WFC profile.
 // A set is unranked: in place of RANKED's rank and record the rows show the
 // players' rank and title on mariostrikers.gg, the community's site for rated
 // play (charged_configure_display_standings), or nothing. So do RANKED's rows
 // outside a set (charged_configure_ranked_opponent): this player's from the
-// search on, the opponent's once the draft has their WFC profile; their names
-// stay the Miis'. Nothing sent changes.
+// search on, the opponent's once the draft has their WFC profile. Nothing
+// sent changes. Both show the players' flags after
+// their names, as Recharged's menus do (charged_configure_display_flags, tweak
+// patch 0119).
 //
 // A set whose rules have Mirror match lets both players draft one captain
 // (tweak patch 0061), and its games dress the away team as the offline tweak
@@ -48,6 +52,7 @@
 #include "platform/login_sync_wait.h"
 #include "platform/menu_snapshot.h"
 #include "platform/ranked_ticket.h"
+#include "platform/row_picture.h"
 
 #include "Game/FE/FrontendSceneCatalog.h"
 #include "Game/FE/feText.h"
@@ -55,6 +60,7 @@
 #include "Game/FE/tlTextInstance.h"
 #include "Game/GameInfo.h"
 #include "Game/GameSceneManager.h"
+#include "Game/MiiManager.h"
 #include "Game/NetworkDebug.h"
 #include "Game/NetworkDraft.h"
 #include "Game/NetworkLobby.h"
@@ -62,17 +68,28 @@
 #include "Game/NetworkPeer.h"
 #include "Game/NetworkSession.h"
 #include "Game/SH/SHNavigation.h"
+#include "NL/gl/glDraw2.h"
+#include "NL/gl/glMatrix.h"
+#include "NL/gl/glMemory.h"
+#include "NL/gl/glState.h"
+#include "NL/gl/glTexture.h"
+#include "NL/gl/glTextureManager.h"
+#include "NL/glx/glxTexture.h"
 #include "NL/nlFont.h"
+#include "NL/nlMemory.h"
 #include "NL/nlString.h"
 #include "NL/platvmath.h"
 #include "mscharged_competitive.h"
 #include "mscharged_tweaks.h"
+#include "overlay/flags.h"
 
 #include <RVLFaceLib/RFL_Database.h>
 #include <dwc/dwc_login.h>
 #include <dwc/dwc_main.h>
 #include <dwc/dwc_report.h>
 
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
@@ -552,6 +569,165 @@ bool Show(TLTextInstance* text, int who, Shown what)
         }
     return false;
 }
+
+// The players' flags after their names (charged_configure_display_flags):
+// this player's (0) and the opponent's (1), RGBA as the host gave them.
+constexpr int kFlagWidth = int(kChargedDisplayFlagWidth), kFlagHeight = int(kChargedDisplayFlagHeight);
+unsigned char sFlags[2][kFlagWidth * kFlagHeight * 4]{};
+bool sHasFlag[2]{};
+unsigned sFlagsVersion = 1;
+
+// Their textures, made in the front end's resource pool with the Mii icons'
+// (MiiManager) and gone with them: two for each player, one shown while the
+// other is written. A flag sits in a light border, as in Recharged's menus:
+// kFlagEdge texels about it, the outer one clear (the border's soft edge).
+constexpr int kFlagEdge = 2;
+constexpr int kFlagTextureWidth = kFlagWidth + 2 * kFlagEdge, kFlagTextureHeight = kFlagHeight + 2 * kFlagEdge;
+static_assert(kFlagTextureWidth % 4 == 0 && kFlagTextureHeight % 4 == 0, "RGB5A3 tiles are 4 x 4 texels");
+constexpr unsigned kFlagTextureBytes = kFlagTextureWidth * kFlagTextureHeight * 2;
+struct FlagTexture
+{
+    unsigned long id;
+    PlatTexture* texture;
+    unsigned char* texels;
+};
+FlagTexture sFlagTextures[2][2]{};
+bool sFlagTexturesMade = false;
+unsigned sFlagTextureVersion[2]{}; // the flag each player's shown texture has
+int sFlagTextureShown[2]{};
+
+// The rows' name texts that show one of the players (mscharged_competitive_show
+// _name): the text, the string it was given, and whose name it is. A row
+// keeps its texts while its screen lasts: two looks (off, over) of at most
+// four rows.
+struct NameText
+{
+    const TLTextInstance* text;
+    const unsigned short* string;
+    int who;
+};
+NameText sNameTexts[8]{};
+
+void NoteName(const TLTextInstance* text, int who)
+{
+    NameText* free = nullptr;
+    for (NameText& entry : sNameTexts)
+    {
+        if (entry.text == text)
+        {
+            entry = who < 0 ? NameText{} : NameText{text, text->m_wcUserString, who};
+            return;
+        }
+        if (!entry.text && !free) free = &entry;
+    }
+    if (who < 0) return;
+    // More texts than rows can have: the oldest goes.
+    if (!free)
+    {
+        std::memmove(&sNameTexts[0], &sNameTexts[1], sizeof sNameTexts - sizeof sNameTexts[0]);
+        free = &sNameTexts[std::size(sNameTexts) - 1];
+    }
+    *free = NameText{text, text->m_wcUserString, who};
+}
+
+// Whose name `text` shows as it was given, -1 none.
+int NameOf(const TLTextInstance* text)
+{
+    if (text->m_OverloadFlags & 0x8) return -1;
+    for (const NameText& entry : sNameTexts)
+        if (entry.text == text) return entry.string == text->m_wcUserString ? entry.who : -1;
+    return -1;
+}
+
+// The flag player `who`'s name has after it in RANKED: -1 none.
+int FlagOf(const TLTextInstance* text)
+{
+    if (!sFlagTexturesMade || !RankedOnline()) return -1;
+    const int who = NameOf(text);
+    return who >= 0 && sHasFlag[who] ? who : -1;
+}
+
+// The flag's size after a name of `font`, in its units, 4:3: as Recharged's
+// menus size theirs (kFlagHeightPerNameSize), by the font's size, its line
+// height (Height, ascent to descent: what an ImGui font's size is). A glyph's
+// RenderAscent is no measure of the capitals: it is the whole font's ascent
+// (room for accents) and its outline, about 1.4 times their height.
+struct FlagSize
+{
+    float height, width, gap;
+};
+FlagSize FlagSizeFor(const nlFont* font)
+{
+    float size = float(font->m_Metrics.Height);
+    if (size <= 0.0f) size = float(font->m_Metrics.Ascent);
+    const float height = size * mscharged::overlay::kFlagHeightPerNameSize;
+    return {height, height * 4.0f / 3.0f, size * mscharged::overlay::kFlagGapPerNameSize};
+}
+
+// The room a name's flag takes after it, in its font's units; 0 none.
+float FlagRoom(const TLTextInstance* text)
+{
+    if (FlagOf(text) < 0) return 0.0f;
+    const nlFont* font = FontOf(text);
+    if (!font) return 0.0f;
+    const FlagSize size = FlagSizeFor(font);
+    return size.gap + size.width;
+}
+
+// A texel of RGB5A3 (big-endian, as GX reads it).
+unsigned short Rgb5a3(const unsigned char* rgba)
+{
+    if (rgba[3] >= 0xE0) return 0x8000 | (rgba[0] >> 3) << 10 | (rgba[1] >> 3) << 5 | rgba[2] >> 3;
+    return (rgba[3] >> 5) << 12 | (rgba[0] >> 4) << 8 | (rgba[1] >> 4) << 4 | rgba[2] >> 4;
+}
+
+// Player `who`'s flag in its border into `texels`, in GX's 4 x 4 tiles.
+void WriteFlag(int who, unsigned char* texels)
+{
+    static constexpr unsigned char kClear[4]{0, 0, 0, 0}, kBorder[4]{240, 240, 240, 150};
+    unsigned char* out = texels;
+    for (int tileY = 0; tileY < kFlagTextureHeight; tileY += 4)
+        for (int tileX = 0; tileX < kFlagTextureWidth; tileX += 4)
+            for (int y = tileY; y < tileY + 4; ++y)
+                for (int x = tileX; x < tileX + 4; ++x)
+                {
+                    const int fx = x - kFlagEdge, fy = y - kFlagEdge;
+                    const bool inside = fx >= 0 && fx < kFlagWidth && fy >= 0 && fy < kFlagHeight;
+                    // The border: the ring next to the flag, without its
+                    // corners (rounded).
+                    const bool ringX = x == kFlagEdge - 1 || x == kFlagTextureWidth - kFlagEdge;
+                    const bool ringY = y == kFlagEdge - 1 || y == kFlagTextureHeight - kFlagEdge;
+                    const bool onX = x >= kFlagEdge - 1 && x <= kFlagTextureWidth - kFlagEdge;
+                    const bool onY = y >= kFlagEdge - 1 && y <= kFlagTextureHeight - kFlagEdge;
+                    const bool border = !inside && onX && onY && !(ringX && ringY);
+                    const unsigned char* rgba =
+                        inside ? &sFlags[who][(fy * kFlagWidth + fx) * 4] : border ? kBorder : kClear;
+                    const unsigned short texel = Rgb5a3(rgba);
+                    *out++ = u8(texel >> 8);
+                    *out++ = u8(texel);
+                }
+}
+
+// The texture showing player `who`'s flag now (written anew when the host
+// gave another).
+unsigned long FlagTextureOf(int who)
+{
+    if (sFlagTextureVersion[who] != sFlagsVersion)
+    {
+        const int next = 1 - sFlagTextureShown[who];
+        FlagTexture& flag = sFlagTextures[who][next];
+        WriteFlag(who, flag.texels);
+        flag.texture->Prepare();
+        sFlagTextureShown[who] = next;
+        sFlagTextureVersion[who] = sFlagsVersion;
+    }
+    return sFlagTextures[who][sFlagTextureShown[who]].id;
+}
+
+// The last text FERender drew smaller (mscharged_competitive_fit_text), and
+// how much.
+const TLTextInstance* sFitText = nullptr;
+float sFitScale = 1.0f;
 } // namespace
 
 extern "C" __attribute__((visibility("default"))) bool charged_configure_competitive(const ChargedCompetitiveRules* rules,
@@ -860,10 +1036,10 @@ extern "C" bool mscharged_log_level_debug(void)
     return sDwcReport != 0;
 }
 
-// Host entry, between frames: the set's players' profile names (UTF-16, at
-// most 32 units, the characters the game's screens can show): this player's
-// and the opponent's; null or empty for a player who keeps the Mii name. Both
-// null: none (the set ended).
+// Host entry, between frames: the set's players' profile names, or outside a
+// set RANKED's (UTF-16, at most 32 units, the characters the game's screens
+// can show): this player's and the opponent's; null or empty for a player who
+// keeps the Mii name. Both null: none (the set or RANKED ended).
 extern "C" __attribute__((visibility("default"))) void charged_configure_display_names(const unsigned short* own,
                                                                                        const unsigned short* opponent)
 {
@@ -900,13 +1076,111 @@ extern "C" __attribute__((visibility("default"))) void charged_configure_ranked_
     ++sNamesVersion;
 }
 
+// Host entry, between frames: the players' flags whose standings were given
+// (this player's and the opponent's), RGBA of `width` x `height`
+// (kChargedDisplayFlagWidth x kChargedDisplayFlagHeight); null for none. The
+// RANKED rows show them after the players' names.
+extern "C" __attribute__((visibility("default"))) void charged_configure_display_flags(const unsigned char* own_rgba,
+                                                                                       const unsigned char* opponent_rgba,
+                                                                                       unsigned width, unsigned height)
+{
+    const bool fits = width == kChargedDisplayFlagWidth && height == kChargedDisplayFlagHeight;
+    const unsigned char* given[2]{own_rgba, opponent_rgba};
+    for (int who = 0; who < 2; ++who)
+    {
+        sHasFlag[who] = fits && given[who];
+        if (sHasFlag[who]) std::memcpy(sFlags[who], given[who], sizeof sFlags[who]);
+    }
+    ++sFlagsVersion;
+}
+
+// Aurora (GXExtra.cpp): forgets the EFB copy made to `dest`, whose texture
+// then is the memory there again.
+extern "C" void GXDestroyCopyTex(void* dest);
+
+namespace {
+// The players' Discord pictures (charged_configure_display_pictures): this
+// player's and the opponent's as the Mii icons' texture (RGB5A3), whether
+// there is one, and a version for each change.
+alignas(32) unsigned char sPictures[2][mscharged::platform::kRowPictureTextureBytes];
+bool sHasPicture[2]{};
+unsigned sPictureVersion[2]{};
+// The rows of the RANKED search and draft fill MiiManager's icons 0 to 3,
+// every frame: the picture each of them holds (who, version) and when it was
+// asked last. An icon not asked for a while may hold another screen's Mii.
+struct IconPicture
+{
+    int who = -1;
+    unsigned version = 0;
+    std::chrono::steady_clock::time_point asked{};
+};
+IconPicture sIcons[4];
+constexpr auto kIconForgotten = std::chrono::milliseconds(250);
+} // namespace
+
+// Host entry, between frames: the Discord pictures of the set's or RANKED's
+// players for its rows (tweak patch 0127), this player's and the opponent's,
+// each 128 x 128 RGBA (FitRowPicture); null: none, the Mii stays.
+extern "C" __attribute__((visibility("default"))) void charged_configure_display_pictures(const unsigned char* own,
+                                                                                         const unsigned char* opponent)
+{
+    const unsigned char* given[2] = {own, opponent};
+    for (int who = 0; who < 2; ++who)
+    {
+        sHasPicture[who] = given[who] != nullptr;
+        if (given[who]) mscharged::platform::EncodeRowPicture(given[who], sPictures[who]);
+        ++sPictureVersion[who];
+    }
+}
+
+// Tweak patch 0127, as a row of the RANKED search or draft makes its Mii's
+// icon `slot`: a set's or RANKED's player with a Discord picture has it there
+// instead.
+extern "C" bool mscharged_competitive_row_picture(const unsigned short* mii_name, const unsigned char* mii_data,
+                                                  int slot)
+{
+    if (slot < 0 || slot >= int(std::size(sIcons)) || !mii_name || !mii_data) return false;
+    IconPicture& icon = sIcons[slot];
+    const auto now = std::chrono::steady_clock::now();
+    if (now - icon.asked > kIconForgotten) icon.who = -1;
+    icon.asked = now;
+    GameSceneManager* manager = GameSceneManager::Instance();
+    // (MiiManager::Instance() has no definition in the module.)
+    MiiManager* miis = MiiManager::s_pInstance;
+    int who = -1;
+    if (manager && miis && manager->IsOnStack(SCENE_ONLINE_MATCHMAKING_DRAFT))
+    {
+        who = NoSetWalk() ? -1 : SetPlayer(mii_name, mii_data);
+        if (who < 0) who = RankedPlayer(mii_name, mii_data);
+    }
+    if (who < 0 || !sHasPicture[who])
+    {
+        // The game makes the Mii's icon there.
+        icon.who = -1;
+        return false;
+    }
+    if (icon.who == who && icon.version == sPictureVersion[who]) return true;
+    // The texture's memory gets the picture, and Aurora draws it from there
+    // instead of the Mii's EFB copy; the texture object made anew is loaded
+    // again.
+    void* buffer = miis->mIconBuffers[slot];
+    std::memcpy(buffer, sPictures[who], sizeof(sPictures[who]));
+    GXDestroyCopyTex(buffer);
+    miis->mIconTextures[slot]->Prepare();
+    icon.who = who;
+    icon.version = sPictureVersion[who];
+    std::fprintf(stderr, "Competitive: a RANKED row shows %s Discord picture\n",
+                 who == 0 ? "this player's" : "the opponent's");
+    return true;
+}
+
 // Match stats (match_stats.cpp): the set's players' profile names on the sides
-// they play, home first; false outside a set's online match or before its
-// sides are set.
+// they play, home first; false outside a set's online match (RANKED's names
+// are for its rows alone) or before its sides are set.
 extern "C" bool mscharged_competitive_side_names(unsigned short (*names)[kNameUnits + 1])
 {
     const short side = LocalSide();
-    if (side < 0 || (!sNames[0][0] && !sNames[1][0])) return false;
+    if (sRanked || side < 0 || (!sNames[0][0] && !sNames[1][0])) return false;
     for (int who = 0; who < 2; ++who)
     {
         unsigned short* to = names[who == 0 ? side : 1 - side];
@@ -1087,6 +1361,8 @@ extern "C" __attribute__((visibility("default"))) void charged_competitive_end_s
     sStartedInGame = false;
     charged_configure_display_names(nullptr, nullptr);
     charged_configure_display_standings(nullptr, nullptr, 0, nullptr, nullptr, 0);
+    charged_configure_display_flags(nullptr, nullptr, kChargedDisplayFlagWidth, kChargedDisplayFlagHeight);
+    charged_configure_display_pictures(nullptr, nullptr);
     mscharged_tweak_set_end();
 }
 
@@ -1097,36 +1373,52 @@ extern "C" void mscharged_competitive_show_name(void* name, void* rank, void* re
     // The record's text is in the game's colour unless it shows a title.
     auto* title = static_cast<TLTextInstance*>(record);
     if (title) Tint(title, std::nullopt);
-    if (!text || !mii_name || !mii_data) return;
+    if (!text) return;
+    if (!mii_name || !mii_data)
+    {
+        NoteName(text, -1);
+        return;
+    }
     // Play RANKED's walk is no set.
     int who = NoSetWalk() ? -1 : SetPlayer(mii_name, mii_data);
     const bool set = who >= 0;
     if (!set) who = RankedPlayer(mii_name, mii_data);
-    if (who < 0) return;
+    if (who < 0)
+    {
+        NoteName(text, -1);
+        return;
+    }
     // The rows show the players' mariostrikers.gg rank and title (in its
-    // colour there) instead of RANKED's rank and record, or nothing; a set's
-    // also their profile names.
+    // colour there) instead of RANKED's rank and record, or nothing, and the
+    // names the host gave (a set's profile names, RANKED's Discord usernames).
     if (auto* shown = static_cast<TLTextInstance*>(rank); shown && !Show(shown, who, Shown::Rank))
         shown->SetVisible(false);
     if (title && Show(title, who, Shown::Title)) Tint(title, sTitleColours[who]);
     else if (title) title->SetVisible(false);
-    if (set) Show(text, who, Shown::Name);
+    if (sNames[who][0]) Show(text, who, Shown::Name);
+    // Its flag after the name it shows now.
+    NoteName(text, who);
 }
 
 extern "C" bool mscharged_competitive_fit_text(void* text, void* matrix)
 {
     auto* instance = static_cast<TLTextInstance*>(text);
+    sFitText = nullptr;
     if (!instance || !matrix) return false;
     const nlMatrix4& drawn = *static_cast<const nlMatrix4*>(matrix);
     if (instance->m_OverloadFlags & 0x8) return false;
     const ShownName* shown = nullptr;
     for (const ShownName& name : sShown)
         if (instance->m_wcUserString == name.text) shown = &name;
-    if (!shown || !shown->text[0]) return false;
+    // A name with its flag after it leaves the flag its room.
+    const float flag = FlagRoom(instance);
+    const unsigned short* string = instance->m_wcUserString;
+    if ((!shown && flag <= 0.0f) || !string || !string[0]) return false;
     const nlFont* font = FontOf(instance);
-    const float width = float(Width(font, shown->text));
-    const float fits = RoomFor(instance);
-    if (font != shown->font || fits <= 0.0f || width <= fits) return false;
+    if (!font || (shown && font != shown->font)) return false;
+    const float width = float(Width(font, string));
+    const float fits = RoomFor(instance) - flag;
+    if (fits <= 0.0f || width <= fits) return false;
     // Smaller about the text's origin, which its alignment keeps in the box
     // (left, centre or right): the name's one row then spans its room.
     const float scale = fits / width;
@@ -1135,7 +1427,119 @@ extern "C" bool mscharged_competitive_fit_text(void* text, void* matrix)
     nlMultMatrices(scaled, smaller, drawn);
     *static_cast<nlMatrix4*>(matrix) = scaled;
     instance->m_DrawOptions |= 0x1000; // one row, not wrapped at the box
+    sFitText = instance;
+    sFitScale = scale;
     return true;
+}
+
+// Tweak patch 0119: FERender drew `text` (with `matrix`, in `colour`, into
+// `view`); a RANKED row's player's name gets their flag after it.
+extern "C" void mscharged_competitive_name_flag(void* text, const void* matrix, const void* colour, void* view)
+{
+    const auto* instance = static_cast<const TLTextInstance*>(text);
+    const float scale = instance == sFitText ? sFitScale : 1.0f;
+    sFitText = nullptr;
+    if (!instance || !matrix || !colour || !view) return;
+    const int who = FlagOf(instance);
+    const nlTextBox::StringDrawInfo& drawn = instance->m_DrawInfo;
+    const unsigned short* string = instance->GetString();
+    const nlFont* font = FontOf(instance);
+    if (who < 0 || !font || drawn.pFont != font || drawn.RowCount != 1 || !string || !string[0] || scale <= 0.0f)
+        return;
+    // Where TLTextInstance::Render put the name's row (FlipY: y up): its box's
+    // corner by the alignment, the row's start in it, and its baseline below
+    // the row's top by the font's ascent.
+    const unsigned long options = drawn.DrawOptions;
+    const nlVector2& box = instance->m_OverloadedAttributes.BoxSize;
+    const float boxX = (options & 0xF) == nlTextBox::AlignCenter ? -box.x / 2.0f
+                     : (options & 0xF) == nlTextBox::AlignRight  ? -box.x
+                                                                   : 0.0f;
+    const float boxY = (options & 0xF0) == nlTextBox::VAlignCenter ? box.y / 2.0f
+                     : (options & 0xF0) == nlTextBox::VAlignBottom ? box.y
+                                                                    : 0.0f;
+    const float leading = (options & nlTextBox::UseFullHeight) ? float(font->m_Metrics.InternalLeading) : 0.0f;
+    const float baseline = boxY - float(drawn.YOffset) - float(font->m_Metrics.Ascent) - leading;
+    const float end = boxX + float(drawn.Rows[0].XOffset) + float(Width(font, string));
+    // The flag (its size unchanged by a name drawn smaller), with its border,
+    // in the middle of the name's line (ascent to descent), as in the menus.
+    const FlagSize size = FlagSizeFor(font);
+    const float texel = size.height / float(kFlagHeight) / scale;
+    const float left = end + size.gap / scale - float(kFlagEdge) * texel;
+    const float middle = baseline + float(font->m_Metrics.Ascent) - float(font->m_Metrics.Height) / 2.0f;
+    const float top = middle + float(kFlagTextureHeight) * texel / 2.0f;
+    const float right = left + float(kFlagTextureWidth) * texel;
+    const float bottom = top - float(kFlagTextureHeight) * texel;
+    glPoly2 quad;
+    quad.m_pos[0] = {left, top};
+    quad.m_pos[1] = {left, bottom};
+    quad.m_pos[2] = {right, bottom};
+    quad.m_pos[3] = {right, top};
+    quad.m_uv[0] = {0.0f, 0.0f};
+    quad.m_uv[1] = {0.0f, 1.0f};
+    quad.m_uv[2] = {1.0f, 1.0f};
+    quad.m_uv[3] = {1.0f, 0.0f};
+    quad.depth = 0.0f;
+    // White, faded as the name.
+    nlColour tint = {{255, 255, 255, static_cast<const nlColour*>(colour)->c[3]}};
+    quad.SetColour(tint);
+    glSetDefaultState(false);
+    glSetRasterState(GLS_AlphaBlend, 1);
+    glSetRasterState(GLS_AlphaTest, 1);
+    glSetRasterState(GLS_AlphaTestRef, 0);
+    glSetRasterState(GLS_Culling, 0);
+    glSetCurrentRasterState(glHandleizeRasterState());
+    glSetCurrentTexture(FlagTextureOf(who), GLTT_Diffuse);
+    glMatrixHandle handle = glAllocMatrix();
+    if (handle == GL_INVALID_MATRIX) return;
+    glSetMatrix(handle, *static_cast<const nlMatrix4*>(matrix));
+    glAttachPoly2(static_cast<GLView*>(view), 0, 1, &quad, &handle);
+}
+
+// Tweak patch 0119: the front end's MiiManager made its Mii icons' textures
+// (in the resource pool of the front end): the flags' go with them.
+extern "C" void mscharged_competitive_make_flag_textures(void)
+{
+    if (sFlagTexturesMade) return;
+    GLResourcePool* pool = glGetCurrentResourcePool();
+    // Never the game's last texture entries (the front end's own need them):
+    // no flags then.
+    constexpr unsigned kTexturesLeft = 64;
+    if (!pool || !gTextureManager || !gTextureManager->mFreeIndices
+        || gTextureManager->mFreeIndices->mCount < kTexturesLeft + 4)
+    {
+        std::fputs("Competitive: no room for the flags' textures; RANKED's rows show no flags\n", stderr);
+        return;
+    }
+    for (int who = 0; who < 2; ++who)
+        for (int n = 0; n < 2; ++n)
+        {
+            char name[24];
+            std::snprintf(name, sizeof name, "recharged flag %d", who * 2 + n);
+            FlagTexture& flag = sFlagTextures[who][n];
+            flag.id = glGetTexture(name);
+            flag.texture = glx_CreatePlatTexture(pool);
+            glRegisterTexture(flag.id, flag.texture, pool);
+            flag.texels = static_cast<unsigned char*>(nlMalloc(kFlagTextureBytes, 32, false));
+            std::memset(flag.texels, 0, kFlagTextureBytes);
+            flag.texture->CreateWithMemory(kFlagTextureWidth, kFlagTextureHeight, GXTex_RGB5A3, 1, flag.texels);
+            flag.texture->Prepare();
+        }
+    sFlagTextureVersion[0] = sFlagTextureVersion[1] = 0;
+    sFlagTexturesMade = true;
+}
+
+// And it goes (the front end unloads): so do they, and the rows' texts.
+extern "C" void mscharged_competitive_drop_flag_textures(void)
+{
+    if (!sFlagTexturesMade) return;
+    for (auto& textures : sFlagTextures)
+        for (FlagTexture& flag : textures)
+        {
+            nlFree(flag.texels);
+            flag = FlagTexture{};
+        }
+    for (NameText& entry : sNameTexts) entry = NameText{};
+    sFlagTexturesMade = false;
 }
 
 // The draft's choice of the match's simulation profile (tweak patch 0067):
@@ -1222,26 +1626,76 @@ extern "C" bool mscharged_competitive_take_main_menu(void)
     return true;
 }
 
+namespace
+{
+// The position of the Mii `id` on the game's Mii list, -1 when it isn't
+// there (not in the Mii database).
+int MiiListPosition(const RFLCreateID& id, const int* official_indices, int count)
+{
+    u16 index = 0;
+    if (!RFLSearchOfficialData(&id, &index)) return -1;
+    for (int position = 0; position < count; ++position)
+        if (official_indices[position] == index) return position;
+    return -1;
+}
+
+// For a walk whose Mii isn't on this computer: the Mii that went online last
+// in this game (its online save slot used last), else the first of the game's
+// list (one with an online slot, a favourite first). -1: no Mii at all.
+int StandInMiiPosition(const int* official_indices, int count, bool& online_last)
+{
+    online_last = false;
+    if (count <= 0) return -1;
+    GameInfoManager* info = nlSingleton<GameInfoManager>::Instance();
+    int best = -1;
+    std::int64_t bestTime = 0;
+    for (int slot = 0; info && slot < 10; ++slot)
+    {
+        RFLCreateID id;
+        std::memcpy(&id, info->GetSaveSlotIdAddress(slot), sizeof id);
+        std::int64_t used = 0;
+        std::memcpy(&used, info->GetSaveSlotLastUsedTime(slot), sizeof used);
+        const int position = MiiListPosition(id, official_indices, count);
+        if (position >= 0 && (best < 0 || used > bestTime))
+        {
+            best = position;
+            bestTime = used;
+        }
+    }
+    online_last = best >= 0;
+    return best >= 0 ? best : 0;
+}
+} // namespace
+
 extern "C" int mscharged_competitive_mii_position(const int* official_indices, int count)
 {
     if (sSetStage != CHARGED_SET_MII || PopupOnTop()) return -1;
-    u16 index = 0;
-    if (RFLSearchOfficialData(&sSetMii, &index))
-        for (int position = 0; position < count; ++position)
-            if (official_indices[position] == index)
-            {
-                sSetStage = CHARGED_SET_OVERLAY;
-                return position;
-            }
-    // Not on this computer (a game the launcher did not start for the set),
-    // or Play RANKED or TOURNAMENT without one: the player chooses the Mii,
-    // and the login still goes on into RANKED (or the online menu).
-    if (sRankedWalk) std::fputs("Ranked: the player chooses the Mii\n", stderr);
-    else if (sRoomWalk) std::fputs("Trophy room: the player chooses the Mii\n", stderr);
-    else std::fputs("Competitive: the set's Mii is not in the Mii database; the player chooses one\n", stderr);
-    EnterLogin();
-    sPlayerChoosesMii = true;
-    return -1;
+    int position = MiiListPosition(sSetMii, official_indices, count);
+    if (position < 0)
+    {
+        // Not on this computer (a game the launcher did not start for the
+        // set, the profile's Mii on another computer), or Play RANKED or
+        // TOURNAMENT without one: another Mii of this game goes online, as
+        // the player's. The game's Mii list never shows (issue #219).
+        bool online_last = false;
+        position = StandInMiiPosition(official_indices, count, online_last);
+        const char* who = sRankedWalk ? "Ranked" : sRoomWalk ? "Trophy room" : "Competitive";
+        if (position >= 0)
+            std::fprintf(stderr, "%s: the player's own Mii is not on this computer; %s goes online\n", who,
+                         online_last ? "the Mii online last in this game" : "the first Mii of the game's list");
+        else
+        {
+            // No Mii at all (the main menu's ONLINE says so first): the list
+            // is the player's, and the login still goes on into RANKED (or
+            // the online menu).
+            std::fprintf(stderr, "%s: no Mii on this computer; the player chooses one\n", who);
+            EnterLogin();
+            sPlayerChoosesMii = true;
+            return -1;
+        }
+    }
+    sSetStage = CHARGED_SET_OVERLAY;
+    return position;
 }
 
 extern "C" bool mscharged_competitive_take_use(void)
@@ -1517,6 +1971,41 @@ extern "C" bool mscharged_competitive_set_away_first(const NetMessageDraft* mess
 extern "C" bool mscharged_competitive_ranked_away_first(void)
 {
     return OfficialApplies() && mscharged_competitive_draft_away_first();
+}
+
+// The side the match will give the RANKED draft's team `team` (0 home, 1 away),
+// for the draft screen's HOME and AWAY (tweak patch 0118, issue #216).
+// StartNetworkedGame puts the draft's first team at home unless the sides
+// swap: a set's game swaps them so that this player plays on the set's side
+// (tweak patch 0079), RANKED by official rules without Defence priority swaps
+// them by each machine's own rules (0112). -1 outside a draft of two RANKED
+// teams (the game's online tournament has its own sides), and for a set's
+// player whose draft is not against the set's opponent: the draft host's
+// game start decides that one.
+extern "C" int mscharged_competitive_draft_team_side(int team)
+{
+    NetworkDraft* draft = NetworkDraft::Instance();
+    const GameInfoManager* info = nlSingleton<GameInfoManager>::Instance();
+    if ((team != 0 && team != 1) || !draft || !info || !g_pNetworkSession || !info->mIsOnlineMode
+        || !info->mOnlineRankedMatch || g_pNetworkSession->mCupMode || draft->mTeamCount != 2)
+        return -1;
+    // Before the game start: StartNetworkedGame then puts the teams in the
+    // sides' order.
+    if (draft->mState < NET_DRAFT_CAPTAINS || draft->mState > NET_DRAFT_FINAL_COUNTDOWN) return -1;
+    const int own = draft->mMyTeamIndex;
+    if (own != 0 && own != 1) return -1;
+    bool swap = false;
+    const int wanted = mscharged_competitive_set_side();
+    if (wanted >= 0)
+    {
+        if (!mscharged_competitive_set_draft(&draft->GetDraftMessage())) return -1;
+        // Unswapped, this machine's team plays on the side of its place in
+        // the draft (the first at home).
+        swap = wanted != own;
+    }
+    else
+        swap = mscharged_competitive_ranked_away_first();
+    return swap ? 1 - team : team;
 }
 
 // Mirror match for the tweak's hooks (game_tweaks.cpp): from the set's draft

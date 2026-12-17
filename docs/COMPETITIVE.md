@@ -5,11 +5,15 @@ or play a [start.gg](https://www.start.gg) tournament without typing in a
 single score. It builds on the online play of 1.1. This is our plan: we are
 working on it, but details can still change if we find better options.
 
-The game's own online mode stays in the game, but out of sight: the main
-menu's globe opens Recharged's **PLAY ONLINE**, and its **WII ONLINE
-(LEGACY)**, the way into the game's own online menu (friend codes, ranked
-matches and rankings as on the Wii), shows only with `wii_online = true` in
-`[online]` of `recharged.ini`.
+The game's own online menu (NINTENDO WFC CENTRAL, with its friend roster,
+friend matches and rankings as on the Wii) is out of sight: the main menu's
+globe opens Recharged's **PLAY ONLINE**, and wherever the game comes back to
+its online menu (after an online match or a set, a search left with
+**Back**), Recharged's pages show in its place: **QUICK PLAY** after a RANKED
+match or a set against a random opponent, **PRIVATE MATCH** after a friend's
+set, else **PLAY ONLINE**. Their **BACK** leads to the main menu. The game's
+friend matches, friend roster, invitations and rankings are closed; Recharged
+finds friends by name on **PRIVATE MATCH**.
 
 ## How a match feels
 
@@ -21,10 +25,10 @@ matches and rankings as on the Wii), shows only with `wii_online = true` in
    game's Recharged Game Menu (**ONLINE** → **LEADERBOARD**): on a server
    with mariostrikers.gg, its ladder of the season (from 1.3.9; the server
    can send it the results of RANKED matches between two Discord players),
-   which the game's own LEADERBOARD (in **WII ONLINE (LEGACY)**) shows too, on
-   its MY RANKING and TOP pages, with the site's rating in place of the
-   points; the game's online menu shows your rank and rating there under
-   your Mii, and the time left of the site's season.
+   which the game's own LEADERBOARD shows too where its online menu still
+   shows (Recharged's menus off), on its MY RANKING and TOP pages, with the
+   site's rating in place of the points; that online menu shows your rank and
+   rating under your Mii, and the time left of the site's season.
 2. In the game, press **F1** (or HOME) for the **Recharged Game Menu**: its
    **ONLINE** has your set; its **QUICK PLAY** → **PRIVATE MATCH** has
    your friends and your recent opponents, and **FIND A PLAYER** finds anyone
@@ -36,7 +40,8 @@ matches and rankings as on the Wii), shows only with `wii_online = true` in
    launcher starts one, a game that already runs goes on without closing. No
    intro, no menus, no friend codes to trade, no searching. You pick your
    captain and sidekicks in the game's own draft, just like on the Wii; the
-   draft shows you both by your full Recharged names, with your rank of the
+   draft shows you both by your full Recharged names and, for Discord players,
+your Discord pictures in place of the Miis, with your rank of the
    season (*Unranked (1/5)* while the placement matches are still to be
    played) and your title (in its colour there) on
    [mariostrikers.gg](https://mariostrikers.gg) for Discord players who have
@@ -56,10 +61,29 @@ A *set* is your series of games against one opponent. Sets are unranked:
 they count in your stats (**MY PLAYER PROFILE**, *Unranked*), not on the
 RANKED leaderboards, which only **RANKED MATCH** plays for. In RANKED your
 row shows your mariostrikers.gg rank and title too, in place of the RANKED
-place and record, from the search on, and your opponent's in the draft,
-beside the Mii names. While you wait or play,
+place and record, from the search on, and your opponent's in the draft; the
+rows name you both by your Discord usernames (a player without Discord keeps
+their Mii's name). While you wait or play,
 your Discord status shows it: waiting for an opponent, or in a set against Bob
 with the score.
+
+## Your rank and title
+
+A Discord player with a profile on mariostrikers.gg sees it on **MY PLAYER
+PROFILE** in the Recharged Game Menu and on the launcher's **Online player
+profile**, as on the site's profile card: the title under the name, in its
+colour and glow, and on the right the MSC 1v1 rank of the season with its
+icon and the ELO (the placement matches played in place of the rank until
+you have one); below, your season reward level of the season with its icon
+and the wins it counts (the placement matches played until you have a rank;
+servers from 1.3.28). Another player's page shows their rank the same way,
+without the season reward level. **Title**
+on both picks your title among those the site lets you pick in Recharged
+(the Free Titles and those you won), each in its look; it changes in
+Recharged, on mariostrikers.gg and on Discord. The pick
+goes with your Discord sign-in: after **Switch profile** or Discord's own
+**Disconnect**, sign in with Discord again first. A title of shame a moderator
+gave you keeps your title until its date. Needs a server from 1.3.28.
 
 ## Challenge a friend
 
@@ -84,11 +108,11 @@ with the score.
   friends, *Friend request sent*, until they are answered (**WITHDRAW
   REQUEST** takes one back); one nobody answers ends after 30 days. **REMOVE
   FRIEND** ends a friendship for both.
-- Outside a match, a box in the bottom-right corner tells you about friend
+- On the main menu, a box in the bottom-right corner tells you about friend
   requests waiting for your answer (also right after the game starts) and
-  about your requests accepted while the game runs; its **SHOW** opens
-  **PRIVATE MATCH**. Once **PRIVATE MATCH** has shown them, the box goes
-  until something new comes.
+  about your requests accepted while the game runs; its **SHOW** (point at it
+  and press A, or click it) opens **PRIVATE MATCH**. Once **PRIVATE MATCH**
+  has shown them, the box goes until something new comes.
 - **PRIVATE MATCH** lists the requests to you, then your friends (those
   online first), then **FIND A PLAYER** and, under it, the last five players
   you played a set against who aren't friends yet, online or not: send them a
@@ -108,7 +132,8 @@ with the score.
 - A flag beside a player's name shows their country: the one the server finds
   from where they connect, unless they chose another or none (Player profile →
   **Flag**; servers from 1.2.11 on). For the flag the server keeps only the
-  country, not the address.
+  country, not the address. RANKED's search and the DOMINATION DRAFT show the
+  players' flags after their names too (servers from 1.3.24 on).
 
 ## Discord friends
 

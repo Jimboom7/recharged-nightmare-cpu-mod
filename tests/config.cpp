@@ -565,20 +565,25 @@ int main()
             std::ofstream(path) << "[display]\nposition =\n";
             Require(LoadConfig(path).settings.position.empty(), "An empty position does not centre the window");
         }
-        // [discord]: the status is on by default and round trips; an
-        // application ID in the INI (testing) is read but never written.
-        Require(defaults.discord_status && defaults.discord_application_id.empty(), "Discord defaults");
-        std::ofstream(path) << "[discord]\nrich_presence = false\napplication_id = 123456789012345678\n";
+        // [discord]: the status and the pictures are on by default and round
+        // trip; an application ID in the INI (testing) is read but never
+        // written.
+        Require(defaults.discord_status && defaults.discord_pictures && defaults.discord_application_id.empty(),
+                "Discord defaults");
+        std::ofstream(path)
+            << "[discord]\nrich_presence = false\npictures = false\napplication_id = 123456789012345678\n";
         auto discordFile = LoadConfig(path);
-        Require(!discordFile.settings.discord_status
+        Require(!discordFile.settings.discord_status && !discordFile.settings.discord_pictures
                 && discordFile.settings.discord_application_id == "123456789012345678", "Discord settings read");
         auto discordSettings = discordFile.settings;
         discordSettings.discord_status = true;
+        discordSettings.discord_pictures = true;
         discordSettings.discord_application_id.clear();
         SaveConfig(discordFile, discordSettings);
         const auto discordReloaded = LoadConfig(path);
-        Require(discordReloaded.settings.discord_status
+        Require(discordReloaded.settings.discord_status && discordReloaded.settings.discord_pictures
                 && discordReloaded.contents.find("rich_presence = true") != std::string::npos
+                && discordReloaded.contents.find("pictures = true") != std::string::npos
                 && discordReloaded.settings.discord_application_id == "123456789012345678",
                 "Saving changed or dropped the Discord application ID");
         hostFile = LoadConfig(host);
@@ -684,20 +689,14 @@ int main()
         Require(hostContents.find("rollback = true") != std::string::npos, "Saving did not add rollback");
         Require(hostContents.find("rollback_test") == std::string::npos
                 && hostContents.find("rollback_log") == std::string::npos, "Saving wrote the rollback test or log");
-        // [online] wii_online (issue #190): WII ONLINE (LEGACY) is off by
-        // default; only the file turns it on, and saving keeps it as it is,
-        // never writing it.
-        Require(!defaults.wii_online, "WII ONLINE (LEGACY) shows by default");
-        std::ofstream(path) << "[online]\nwii_online = true\n";
-        auto wiiOnline = LoadConfig(path);
-        Require(wiiOnline.settings.wii_online, "wii_online not read");
-        SaveConfig(wiiOnline, wiiOnline.settings);
-        Require(LoadConfig(path).settings.wii_online
-                    && LoadConfig(path).contents.find("wii_online = true") != std::string::npos,
-                "Saving dropped wii_online");
-        Require(hostContents.find("wii_online") == std::string::npos, "Saving wrote wii_online");
+        // [online] wii_online (WII ONLINE (LEGACY), gone with issue #219): an
+        // old file's line, even an odd value, reads without complaint and
+        // stays as it is; saving never writes it.
         std::ofstream(path) << "[online]\nwii_online = yes\n";
-        Reject([&] { LoadConfig(path); });
+        auto wiiOnline = LoadConfig(path);
+        SaveConfig(wiiOnline, wiiOnline.settings);
+        Require(LoadConfig(path).contents.find("wii_online = yes") != std::string::npos, "Saving dropped wii_online");
+        Require(hostContents.find("wii_online") == std::string::npos, "Saving wrote wii_online");
         std::ofstream(path) << "[online]\nrollback = false\n";
         auto rollbackOff = LoadConfig(path);
         Require(!rollbackOff.settings.rollback, "Rollback off read");
