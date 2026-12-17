@@ -12,23 +12,17 @@ a slide is drawn less often (10 % less per level).
 
 diff --git a/include/Game/AI/DesireBackslide.h b/include/Game/AI/DesireBackslide.h
 new file mode 100644
-index 000000000000..2c792380da02
+index 000000000000..1bcce0a3d718
 --- /dev/null
 +++ b/include/Game/AI/DesireBackslide.h
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,85 @@
 +#ifndef GAME_AI_DESIRE_BACKSLIDE_H
 +#define GAME_AI_DESIRE_BACKSLIDE_H
 +
-+// Port tweak "Nightmare CPU" (MSCHARGED_TWEAK_NIGHTMARE_CPU): the backslide. A CPU
-+// fielder receiving a ground pass slides toward the ball, the move a human
-+// makes by pressing slide while a pass comes in (DesireReceivePass::
-+// ProcessUserInput). The slide takes the ball earlier, at any pass speed, and
-+// knocks over an opponent in its way. The pilot's Receive state (Pilot.h)
-+// plans it every tick of a ground pass to it (PlanBackslide: whether a slide
-+// could start now and how safe it and the plain reception are) and weighs it
-+// against the reception; StartBackslide starts it, then the receiver changes
-+// to this desire, which holds it until the slide ends. Implemented in
-+// DesireSlideAttack.cpp.
++// Nightmare CPU: the backslide. A CPU player receiving a ground pass slides
++// toward the ball, as a human does by pressing slide while a pass comes in.
++// The pilot plans it every tick and weighs it against the reception; this
++// desire holds the slide until it ends. Implemented in DesireSlideAttack.cpp.
 +#if defined(MSCHARGED_TWEAKS)
 +
 +#include "Game/AI/Desire.h"
@@ -36,18 +30,22 @@ index 000000000000..2c792380da02
 +
 +class cFielder;
 +
-+// The earliest hit by an opponent (or item) on a spot (the pilot's
-+// pressure, given by the caller), not counting the apIgnore ones; *ppThreat:
-+// the opponent (NULL for an item or none); a large value for none.
++// The earliest hit on a spot (large: none); *ppThreat: the opponent (NULL for
++// an item or none).
 +typedef float (*BackslideHitFunc)(cFielder* pFielder, const nlVector3& v3Spot, cFielder* const* apIgnore, int nIgnore,
 +    cFielder** ppThreat);
 +
-+// A slide that could start now (PlanBackslide): where it meets the ball and
-+// ends, and the margins (how long after the receiver can act again the first
-+// tackle could come; negative: before) of the slide (at its end, the knocked
-+// over ones not counted) and of the plain reception (at his spot, after the
-+// ball's arrival and its end lag); whom it knocks over (his team then gets an
-+// item) and whether one of them is who would tackle the reception first.
++// A slide's speed some time after its start (0 once over).
++float GetBackslideSpeedAt(float fTime, float fSpeed, float fEndSpeed, float fSlideTime, float fDecelTime);
++// Where another player is after some time and his speed then; true while his
++// slide still runs.
++bool GetBackslideOtherAt(cFielder* pOther, float fTime, float fMaxWay, nlVector3* pAt, float* pSpeed);
++// Whether another player's slide wins against ours when they meet.
++bool DoesBackslideOtherWin(cFielder* pFielder, const nlVector3& v3Us, float fSpeed, float fDX, float fDY, bool bWithBall,
++    cFielder* pOther, const nlVector3& v3Them, float fOtherSpeed);
++
++// A slide that could start now: where it meets the ball and ends, its margin
++// and the plain reception's, and whom it knocks over.
 +struct BackslidePlan
 +{
 +    nlVector3 v3Intercept;
@@ -62,7 +60,7 @@ index 000000000000..2c792380da02
 +    cFielder* apHit[4];
 +    int nHits;
 +    bool bHitsStayThreat;
-+    // Both margins and whom it knocks over, for the traces.
++    // Both margins and whom it knocks over, for the logs.
 +    char szWhat[400];
 +};
 +
@@ -75,39 +73,25 @@ index 000000000000..2c792380da02
 +    virtual bool Initialize(void*);
 +    virtual void Update(DesireUpdate*, float);
 +
-+    // A new pass to pFielder (its reception starts): its chance to
-+    // backslide is drawn again.
++    // A new pass to the fielder: its chance to backslide is drawn again.
 +    static void ResetForPass(cFielder* pFielder);
-+    // Whether a slide toward the incoming pass could start now (the tweak
-+    // on, the level's draw, its window or last chance, the slide meeting the
-+    // ball on its real path, low there, nobody in its way who wins),
-+    // and its plan; false with the reason in the note (GetNote). The caller
-+    // rules out a chosen one-touch pass or shot, a running reception
-+    // animation and lob passes. fAnimStart: the time until the reception
-+    // animation starts (negative: unknown), the slide's last chance;
-+    // fReceptionLag: how long after the ball's arrival the plain reception
-+    // can act again (its end lag); pHitFunc: the earliest hit on a spot (the
-+    // slide's end, the receiver's spot).
++    // Whether a slide toward the incoming pass could start now, and its plan;
++    // false with the reason in the note.
 +    static bool PlanBackslide(cFielder* pFielder, float fAnimStart, float fReceptionLag, BackslideHitFunc pHitFunc,
 +        BackslidePlan* pPlan);
-+    // Starts the planned slide (the caller then changes to
-+    // FIELDER_DESIRE_BACKSLIDE); false when it did not start.
++    // Starts the planned slide; false when it did not start.
 +    static bool StartBackslide(cFielder* pFielder, const BackslidePlan& plan);
-+    // The caller did not take a possible slide this tick, and why (the
-+    // note counts these ticks).
++    // Notes that a possible slide was not taken this tick, and why.
 +    static void NoteRefused(cFielder* pFielder, const char* pWhy);
-+    // For the traces: why it has not slid on this pass (the draw, the
-+    // window, the ticks refused and the last reason), or what the slide does
-+    // once it started.
++    // Why it has not slid on this pass, or what the slide does, for the logs.
 +    static const char* GetNote(cFielder* pFielder);
-+    // The slide may still come on this pass (not drawn yet, or drawn and not
-+    // started).
++    // Whether the slide may still come on this pass.
 +    static bool IsPending(cFielder* pFielder);
 +
 +private:
 +    bool mbChanceDrawn;
 +    bool mbChanceWon;
-+    // This pass: ticks judged, refused, the last refusal, a slide.
++    // This pass: ticks judged and refused, and whether a slide started.
 +    int mnJudged;
 +    int mnRefused;
 +    bool mbStarted;
@@ -118,21 +102,103 @@ index 000000000000..2c792380da02
 +#endif // MSCHARGED_TWEAKS
 +#endif // GAME_AI_DESIRE_BACKSLIDE_H
 diff --git a/include/Game/AI/FielderDesireTypes.h b/include/Game/AI/FielderDesireTypes.h
-index 035c8deb3706..59d8b3918926 100644
+index 26d6cd6b6246..79998284133d 100644
 --- a/include/Game/AI/FielderDesireTypes.h
 +++ b/include/Game/AI/FielderDesireTypes.h
-@@ -40,6 +40,9 @@ enum eFielderDesireState
+@@ -40,6 +40,8 @@ enum eFielderDesireState
      FIELDER_DESIRE_STEERING = 34,
      FIELDER_DESIRE_WALUIGI_WALL = 35,
  #if defined(MSCHARGED_TWEAKS)
-+    // Port tweak "Nightmare CPU": the CPU receiver's slide toward a pass
-+    // (DesireBackslide.h). The script does not know it; native code starts it.
++    // Nightmare CPU: the CPU receiver's slide toward a pass.
 +    FIELDER_DESIRE_BACKSLIDE = 36,
-     // Port tweak "Nightmare CPU": the count of the fielder machine's states,
-     // after the tweak's own desires (36 on, which the script does not know).
+     // Nightmare CPU: the count of the fielder machine's states.
      FIELDER_DESIRE_TWEAK_END,
+ #endif
+diff --git a/src/Game/AI/DesireRunToNet.cpp b/src/Game/AI/DesireRunToNet.cpp
+index 86f8ae7f8b01..b1ccb790b1d2 100644
+--- a/src/Game/AI/DesireRunToNet.cpp
++++ b/src/Game/AI/DesireRunToNet.cpp
+@@ -115,3 +115,78 @@ inline void DesireRunToNet::SyncLog(
+ inline DesireRunToNet::~DesireRunToNet()
+ {
+ }
++// The first hit on a spot, for the backslide.
++static float GetBackslideHit(cFielder* pFielder, const nlVector3& v3Spot, cFielder* const* apIgnore, int nIgnore,
++    cFielder** ppThreat)
++{
++    CarrierHit hit;
++    float fHit = GetCarrierEarliestHit(pFielder, v3Spot, v3Zero, true, apIgnore, nIgnore, &hit, NULL, 0, 0.0f,
++        GetPilotPassSeen());
++    *ppThreat = hit.pOpponent;
++    return fHit;
++}
++// Backslide: a slide into a ground pass before the reception, valued as the
++// reception at its end.
++class PilotBackslideEvaluator : public PilotEvaluator
++{
++public:
++    virtual int GetAction() const { return PILOT_ACTION_BACKSLIDE; }
++    virtual const char* GetName() const { return "Backslide"; }
++
++    virtual bool IsPossible(const PilotSituation& s, const char** ppWhyNot)
++    {
++        *ppWhyNot = NULL;
++        if (s.pReceive == NULL)
++        {
++            *ppWhyNot = "~no pass on its way";
++            return false;
++        }
++        const ReceiveView& view = GetReceiveView(s);
++        if (view.bLob)
++        {
++            *ppWhyNot = "a lob";
++            return false;
++        }
++        if (view.bAnimation || s.pReceive->HasPilotOneTouch())
++        {
++            *ppWhyNot = view.bAnimation ? "the reception animation runs" : "a one-touch is asked for";
++            return false;
++        }
++        return true;
++    }
++
++    virtual void Evaluate(const PilotSituation& s, PilotOption* pOption)
++    {
++        const ReceiveView& view = GetReceiveView(s);
++        BackslidePlan& plan = sPilotBackslidePlan[s.pFielder->m_pTeam->m_nSide & 1];
++        float fAnimStart = s.pReceive->GetContactAnim() > 0
++            ? s.pReceive->GetAnimStartTime() - FixedUpdateTask::GetPhysicsUpdateTick()
++            : -1.0f;
++        if (!DesireBackslide::PlanBackslide(s.pFielder, fAnimStart, view.fLag, GetBackslideHit, &plan))
++        {
++            pOption->bPossible = false;
++            pOption->pNotPossible = DesireBackslide::GetNote(s.pFielder);
++            return;
++        }
++        snPilotBackslidePossible[s.pFielder->m_pTeam->m_nSide & 1] = s.nFrame;
++        char szReception[420];
++        pOption->eState = PILOT_BACKSLIDE;
++        pOption->v3Point = plan.v3End;
++        float fFoul = EvSlideFoul(s.pFielder, plan.nHits, plan.v3Intercept);
++        const nlVector3& v3Here = s.pFielder->m_DetChar.m_v3Position;
++        DribbleTeleport start = GetDribbleEndStart(nlATan2Angle(plan.v3End.y - v3Here.y, plan.v3End.x - v3Here.x),
++            s.pFielder->GetSpeedPowerupAdjusted(GetJogSpeed(s.pFielder->GetTweaks())), GetPilotPassSeen(), plan.fSlideEnd);
++        CarrierHit end;
++        GetCarrierEarliestHit(s.pFielder, plan.v3End, v3Zero, true, plan.apHit, plan.nHits, &end, NULL, 0, 0.0f,
++            GetPilotPassSeen(), plan.fSlideEnd);
++        pOption->fEv = EvPilotReception(s.pFielder, plan.v3End, s.fCharge, plan.fSlideEnd, plan.fSlideMargin,
++                           EvChance(end, plan.fSlideEnd), start, NULL, szReception, sizeof(szReception))
++            - fFoul;
++        AddPilotEvTerm(pOption, "free", plan.fSlideMargin < 9.0f ? plan.fSlideMargin : 9.0f);
++        AddPilotEvTerm(pOption, "foul", fFoul);
++        SetPilotOptionWhy(pOption, "meets the ball at (%.1f, %.1f) in %.2f s%s, ends at (%.1f, %.1f): %s - foul %.3f (%d "
++            "knocked over); %s",
++            plan.v3Intercept.x, plan.v3Intercept.y, plan.fInterceptTime, plan.bLastChance ? " (last chance)" : "",
++            plan.v3End.x, plan.v3End.y, szReception, fFoul, plan.nHits, plan.szWhat);
++    }
++};
 diff --git a/src/Game/AI/DesireSlideAttack.cpp b/src/Game/AI/DesireSlideAttack.cpp
-index 5e1f5981ba22..68fa22490a97 100644
+index 5e1f5981ba22..4325002f7bc6 100644
 --- a/src/Game/AI/DesireSlideAttack.cpp
 +++ b/src/Game/AI/DesireSlideAttack.cpp
 @@ -10,6 +10,17 @@
@@ -153,48 +219,38 @@ index 5e1f5981ba22..68fa22490a97 100644
  
  static float sSlideAttackTargetLeadTime = 0.25f;
  static unsigned short sDesireSlideAttackType = 0xFFFF;
-@@ -179,3 +190,478 @@ inline void DesireSlideAttack::SyncLog(
+@@ -179,3 +190,493 @@ inline void DesireSlideAttack::SyncLog(
          cache->ChecksumData(sDesireSlideAttackType, data, context);
      }
  }
 +
 +#if defined(MSCHARGED_TWEAKS)
-+// Port tweak "Nightmare CPU": the backslide (DesireBackslide.h). The numbers are
-+// starting values for tuning in game.
++// Nightmare CPU: the backslide.
 +
 +// The slide starts once the ball would meet it within its full-speed time
-+// plus this share of its slowing down. It takes the ball over its whole
-+// length (CharTweaks.ini: 0.06 to 0.1 s at full speed, then 0.3 to 0.4 s
-+// slowing down), so a short pass gets it right after the pass, a long one
-+// later.
++// plus this share of its slowing down.
 +static float sBackslideDecelTimeShare = 0.5f;
-+// No hit (the caller's pressure function) on where it ends before it ends:
-+// with the ball taken in the slide he can act once it is over.
 +// Points along the slide checked against the opponents.
 +static const int sBackslidePathSteps = 10;
-+// Whether it beats the plain reception is the caller's (the pilot's Receive
-+// state weighs both margins and whom it knocks over).
 +// The chance per pass: 1 at level 5, this much less per level below.
 +static float sBackslideChanceLossPerLevel = 0.1f;
-+// The reception animation starts within this (about two ticks): the slide's
-+// last chance.
++// The reception animation starts within this: the slide's last chance.
 +static float sBackslideLastChance = 0.04f;
 +// The slide meets the ball within its width plus this.
-+static float sBackslideMeetReach = 0.2f;
-+// The ball is low on the ground below this height (where the slide meets it).
++static float sBackslideMeetReach = 0.15f;
++// The ball counts as low below this height where the slide meets it.
 +static float sBackslideFlatHeight = 0.36f;
 +
-+// The slide lasts about half a second; this only ends a desire left behind.
++// Ends a backslide desire left behind after this long.
 +static float sBackslideMaxDuration = 2.0f;
 +
-+// Why the slide does not start this tick (GetNote).
++// Notes why the slide does not start this tick.
 +static void NoteBackslideNotNow(char* szNote, int nSize, const char* pReason, const char* pDetail)
 +{
 +    snprintf(szNote, nSize, "%s%s", pReason, pDetail);
 +}
 +
-+// The distance the slide covers in fTime: fSpeed for fSlideTime, then slowing
-+// down evenly to fEndSpeed over fDecelTime (cFielder::ActionSlideAttack).
++// The distance the slide covers in a time.
 +static float GetBackslideDistance(
 +    float fTime, float fSpeed, float fEndSpeed, float fSlideTime, float fDecelTime)
 +{
@@ -210,13 +266,77 @@ index 5e1f5981ba22..68fa22490a97 100644
 +    return fSpeed * (fSlideTime + fDecel) - 0.5f * (fSpeed - fEndSpeed) / fDecelTime * fDecel * fDecel;
 +}
 +
-+// The slide of pFielder along v2Direction against the plain reception (the
-+// ball arriving in fPassTime where he is), each opponent assumed to keep
-+// running as he does now. One it runs into has to be one the slide knocks
-+// over (cFielder::CollideWithCharacterCallback,
-+// TestCollisionForInvincibility), else he wins; the knocked over ones are no
-+// threat at its end. Each margin: how long after the receiver can act again
-+// the first tackle could come (negative: before).
++float GetBackslideSpeedAt(float fTime, float fSpeed, float fEndSpeed, float fSlideTime, float fDecelTime)
++{
++    if (fTime <= fSlideTime)
++    {
++        return fSpeed;
++    }
++    if (fTime >= fSlideTime + fDecelTime)
++    {
++        return 0.0f;
++    }
++    return fSpeed - (fSpeed - fEndSpeed) * (fTime - fSlideTime) / fDecelTime;
++}
++
++bool GetBackslideOtherAt(cFielder* pOther, float fTime, float fMaxWay, nlVector3* pAt, float* pSpeed)
++{
++    const nlVector3& v3Position = pOther->m_DetChar.m_v3Position;
++    const nlVector3& v3Motion = pOther->m_DetChar.m_v3Velocity;
++    float fSpeed = nlSqrt(v3Motion.x * v3Motion.x + v3Motion.y * v3Motion.y, true);
++    if (!pOther->IsSlideAttacking() || fSpeed < 0.1f)
++    {
++        nlVec3Set(*pAt, v3Position.x + fTime * v3Motion.x, v3Position.y + fTime * v3Motion.y, 0.0f);
++        *pSpeed = fSpeed;
++        return false;
++    }
++    PlayerTweaks* pTweaks = pOther->GetTweaks();
++    float fEndSpeed = pOther->m_pBall != NULL ? GetJogSpeed(pTweaks) : 1.0f;
++    float fTimer = pOther->m_DetPlayer.m_tSlideAttackTimer.GetSeconds();
++    bool bFull = pOther->m_eSlideAttackState == SLIDE_ATTACK_SLIDING;
++    float fFull = bFull ? fTimer : 0.0f;
++    float fDecel = bFull ? GetSlideDecelTime(pTweaks) : fTimer;
++    if (fDecel < 0.01f)
++    {
++        fDecel = 0.01f;
++    }
++    float fWay = GetBackslideDistance(fTime, fSpeed, fEndSpeed, fFull, fDecel);
++    fWay = fWay < fMaxWay ? fWay : fMaxWay;
++    nlVec3Set(*pAt, v3Position.x + fWay * v3Motion.x / fSpeed, v3Position.y + fWay * v3Motion.y / fSpeed, 0.0f);
++    *pSpeed = GetBackslideSpeedAt(fTime, fSpeed, fEndSpeed, fFull, fDecel);
++    return fTime < fFull + fDecel;
++}
++
++bool DoesBackslideOtherWin(cFielder* pFielder, const nlVector3& v3Us, float fSpeed, float fDX, float fDY, bool bWithBall,
++    cFielder* pOther, const nlVector3& v3Them, float fOtherSpeed)
++{
++    float fToX = v3Them.x - v3Us.x;
++    float fToY = v3Them.y - v3Us.y;
++    float fTo = nlSqrt(fToX * fToX + fToY * fToY, true);
++    if (bWithBall && fTo > 0.01f)
++    {
++        const nlVector3& v3Motion = pOther->m_DetChar.m_v3Velocity;
++        float fMotion = nlSqrt(v3Motion.x * v3Motion.x + v3Motion.y * v3Motion.y, true);
++        float fCos45 = 0.7071f;
++        bool bTheyFace = fMotion > 0.1f && -(fToX * v3Motion.x + fToY * v3Motion.y) / (fTo * fMotion) > fCos45;
++        bool bWeFace = (fToX * fDX + fToY * fDY) / fTo > fCos45;
++        if (bTheyFace && !bWeFace)
++        {
++            return true;
++        }
++    }
++    float fOurs = pFielder->GetTweaks()->GetDefenseSize();
++    float fTheirs = pOther->GetTweaks()->GetDefenseSize();
++    if (fTheirs != fOurs)
++    {
++        return fTheirs > fOurs;
++    }
++    return fOtherSpeed >= fSpeed;
++}
++
++// The slide against the plain reception: who wins where they meet, whom it
++// knocks over, and both margins (how long after he can act again the first
++// tackle could come; negative: before).
 +struct BackslideJudgement
 +{
 +    cFielder* pWinner;
@@ -231,7 +351,7 @@ index 5e1f5981ba22..68fa22490a97 100644
 +};
 +
 +static void JudgeBackslide(cFielder* pFielder, const nlVector2& v2Direction, float fSpeed, float fEndSpeed,
-+    float fSlideTime, float fDecelTime, float fPassTime, float fReceptionLag, BackslideHitFunc pHitFunc,
++    float fSlideTime, float fDecelTime, float fPassTime, float fReceptionLag, float fMeetTime, BackslideHitFunc pHitFunc,
 +    BackslideJudgement* pJudgement)
 +{
 +    const nlVector3& v3Start = pFielder->m_DetChar.m_v3Position;
@@ -251,8 +371,6 @@ index 5e1f5981ba22..68fa22490a97 100644
 +    cTeam* pOtherTeam = pFielder->m_pTeam->GetOtherTeam();
 +    for (int i = 0; i < 4; i++)
 +    {
-+        // Nobody to fear or to knock over: down, frozen (as the training
-+        // opponent's missing fielders) or intangible.
 +        cFielder* pOpponent = pOtherTeam->GetFielder(i);
 +        if (pOpponent == NULL || !pOpponent->mbTangible || pOpponent->IsFallenDown()
 +            || pOpponent->IsFrozenStateActive())
@@ -260,24 +378,31 @@ index 5e1f5981ba22..68fa22490a97 100644
 +            continue;
 +        }
 +
-+        const nlVector3& v3Position = pOpponent->m_DetChar.m_v3Position;
-+        const nlVector3& v3Velocity = pOpponent->m_DetChar.m_v3Velocity;
 +        float fOpponentRadius = 0.0f;
 +        pOpponent->m_pPhysicsCharacter->GetRadius(&fOpponentRadius);
 +        float fContactSq = (fRadius + fOpponentRadius) * (fRadius + fOpponentRadius);
 +        bool bRunsInto = false;
++        bool bSlideWins = false;
 +        for (int nStep = 0; nStep <= sBackslidePathSteps && !bRunsInto; nStep++)
 +        {
 +            float fTime = fTotalTime * (float)nStep / (float)sBackslidePathSteps;
 +            float fDistance = GetBackslideDistance(fTime, fSpeed, fEndSpeed, fSlideTime, fDecelTime);
-+            float fDeltaX = v3Start.x + fDistance * v2Direction.x - (v3Position.x + fTime * v3Velocity.x);
-+            float fDeltaY = v3Start.y + fDistance * v2Direction.y - (v3Position.y + fTime * v3Velocity.y);
++            nlVector3 v3Us;
++            nlVec3Set(v3Us, v3Start.x + fDistance * v2Direction.x, v3Start.y + fDistance * v2Direction.y, 0.0f);
++            nlVector3 v3Them;
++            float fTheirSpeed;
++            bool bSliding = GetBackslideOtherAt(pOpponent, fTime, 99.0f, &v3Them, &fTheirSpeed);
++            float fDeltaX = v3Us.x - v3Them.x;
++            float fDeltaY = v3Us.y - v3Them.y;
 +            bRunsInto = fDeltaX * fDeltaX + fDeltaY * fDeltaY < fContactSq;
++            bSlideWins = bRunsInto && bSliding
++                && DoesBackslideOtherWin(pFielder, v3Us,
++                    GetBackslideSpeedAt(fTime, fSpeed, fEndSpeed, fSlideTime, fDecelTime), v2Direction.x,
++                    v2Direction.y, fTime >= fMeetTime, pOpponent, v3Them, fTheirSpeed);
 +        }
 +        if (bRunsInto)
 +        {
-+            // Invincible, giant, sliding or hitting himself, he wins.
-+            if (pOpponent->IsInvincibleChars() || pOpponent->IsSuperGrowActive() || pOpponent->IsSlideAttacking()
++            if (pOpponent->IsInvincibleChars() || pOpponent->IsSuperGrowActive() || bSlideWins
 +                || pOpponent->m_eActionState == ACTION_HIT)
 +            {
 +                if (pJudgement->pWinner == NULL)
@@ -292,10 +417,6 @@ index 5e1f5981ba22..68fa22490a97 100644
 +        }
 +    }
 +
-+    // The earliest hit (pHitFunc, the pilot's pressure) on the plain
-+    // reception at his spot, which can act again its end lag after the
-+    // ball's arrival, and at the slide's end when it gets there, the knocked
-+    // over ones not counted.
 +    pJudgement->fStayMargin = pHitFunc(pFielder, v3Start, NULL, 0, &pJudgement->pStayThreat) - (fPassTime + fReceptionLag);
 +    nlVector3 v3End;
 +    nlVec3Set(v3End, pJudgement->fEndX, pJudgement->fEndY, 0.0f);
@@ -303,7 +424,7 @@ index 5e1f5981ba22..68fa22490a97 100644
 +        - fTotalTime;
 +}
 +
-+// "Boo [home] (…) could tackle at its end 0.20 s before he can act".
++// Describes a margin for the logs.
 +static void DescribeBackslideMargin(char* szText, int nSize, cFielder* pThreat, float fMargin, const char* pWhere)
 +{
 +    if (fMargin >= 90.0f)
@@ -334,16 +455,12 @@ index 5e1f5981ba22..68fa22490a97 100644
 +bool DesireBackslide::Initialize(void* context)
 +{
 +    bool result = Desire::Initialize(context);
-+    // StartBackslide has just started the slide; this desire only holds it, as
-+    // DesireSlideAttack does once its slide runs.
 +    mMaxDuration = sBackslideMaxDuration;
 +    return result && m_pFielder->m_eActionState == ACTION_SLIDE_ATTACK;
 +}
 +
 +void DesireBackslide::Update(DesireUpdate* update, float)
 +{
-+    // FinishSlideAttack ends this desire with the slide; whatever else ends
-+    // the slide (a hit, the end of play) ends it here.
 +    if (m_pFielder->m_eActionState != ACTION_SLIDE_ATTACK)
 +    {
 +        update->SetDesireFinished();
@@ -400,8 +517,6 @@ index 5e1f5981ba22..68fa22490a97 100644
 +bool DesireBackslide::PlanBackslide(cFielder* pFielder, float fAnimStart, float fReceptionLag, BackslideHitFunc pHitFunc,
 +    BackslidePlan* pPlan)
 +{
-+    // A fielder of a CPU team (a human slides with his pad, ProcessUserInput)
-+    // whom the ground pass still goes to.
 +    cBall* pBall = g_pBall;
 +    if (!IsNightmarePilot(pFielder) || !g_pGame->IsGameplayOrOvertime()
 +        || pBall->m_pOwner != NULL || pBall->meBallState != BALL_STATE_GROUND_PASS
@@ -410,9 +525,6 @@ index 5e1f5981ba22..68fa22490a97 100644
 +        return false;
 +    }
 +
-+    // As for the human slide during a pass (IsReceivePassDekeRequested); and
-+    // a super power's own reception stays (Mario's and Luigi's; Yoshi takes
-+    // no ball during his).
 +    DesireBackslide* pDesire = (DesireBackslide*)GetFielderDesire(pFielder, FIELDER_DESIRE_BACKSLIDE);
 +    if (pDesire == NULL)
 +    {
@@ -427,8 +539,6 @@ index 5e1f5981ba22..68fa22490a97 100644
 +        return false;
 +    }
 +
-+    // One draw per pass: the CPU backslides with the chance of its level
-+    // (GetNightmareLevel: 100 % at level 5, 10 % less per level below).
 +    if (!pDesire->mbChanceDrawn)
 +    {
 +        float fChance = 1.0f - sBackslideChanceLossPerLevel * (float)GetNightmareLevelsBelowTop(pFielder->m_pTeam);
@@ -445,9 +555,6 @@ index 5e1f5981ba22..68fa22490a97 100644
 +        return false;
 +    }
 +
-+    // Where and when the slide meets the ball: the search the slide itself
-+    // makes this tick (CalcSlideAttackBallIntercept with the pass still going),
-+    // so it aims at this point. The ball has to be low enough to take.
 +    PlayerTweaks* pTweaks = pFielder->GetTweaks();
 +    float fSpeed = pFielder->GetSlideAttackSpeed(0);
 +    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
@@ -463,12 +570,6 @@ index 5e1f5981ba22..68fa22490a97 100644
 +        NoteBackslideNotNow(pDesire->mszNote, sizeof(pDesire->mszNote), "the slide would not meet the ball low enough", "");
 +        return false;
 +    }
-+    // Only a ball low on the ground where the slide meets it (a pass out of
-+    // a lob, or a goalie's throw, close by can still be above it): low (as
-+    // DesireReceivePass::ExecutePass judges the ground) by the ball's own
-+    // simulation. Its small hops do not count (a ground pass hops at 0.2 to
-+    // 0.25 with a vertical speed of about 3 all the way; until nm101 a
-+    // vertical speed over 1 refused nearly every slide).
 +    if (v3Intercept.z >= sBackslideFlatHeight)
 +    {
 +        snprintf(pDesire->mszNote, sizeof(pDesire->mszNote),
@@ -483,9 +584,6 @@ index 5e1f5981ba22..68fa22490a97 100644
 +    {
 +        fDecelTime = 0.01f;
 +    }
-+    // Its window; the reception animation starting next tick (fAnimStart,
-+    // the time until it starts; negative: unknown) is the last chance, since
-+    // a slide cannot start once it runs.
 +    float fWindow = fSlideTime + sBackslideDecelTimeShare * fDecelTime;
 +    bool bLastChance = fAnimStart >= 0.0f && fAnimStart <= sBackslideLastChance;
 +    if (fInterceptTime > fWindow && !bLastChance)
@@ -497,8 +595,6 @@ index 5e1f5981ba22..68fa22490a97 100644
 +        return false;
 +    }
 +
-+    // The ball already at the feet: the slide would keep the run's direction
-+    // instead of aiming (InitActionSlideAttack), and the reception is due.
 +    nlVector3 v3BallDelta;
 +    nlVec3Sub(v3BallDelta, v3Position, pBall->m_v3Position);
 +    if (nlSqrt(v3BallDelta.GetLengthSq3D(), true) < 0.1f + GetScaledPlayerWidth(pTweaks, pFielder->GetPlayerScale()))
@@ -517,27 +613,12 @@ index 5e1f5981ba22..68fa22490a97 100644
 +    v2Direction.x *= fRecipLength;
 +    v2Direction.y *= fRecipLength;
 +
-+    // The slide aims at that point as if it kept full speed, but it slows
-+    // down after its slide time: it has to meet the ball on its real path
-+    // (GetBackslideDistance along the aim, the ball where it rolls,
-+    // PredictBallPosition) within its width plus sBackslideMeetReach, the ball
-+    // below 0.5, before the slide is over.
 +    float fWidth = GetScaledPlayerWidth(pTweaks, pFielder->GetPlayerScale());
 +    float fJog = GetJogSpeed(pTweaks);
 +    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
 +    float fClosest = 99.0f;
 +    float fClosestTime = 0.0f;
 +    float fMeetTime = -1.0f;
-+    // The game takes the ball (cPlayer::CanPickupBall) only once the ball's
-+    // no-pickup timer (0.1 s after a pass's release, ReleaseBallForPass) has
-+    // run out, and only with the ball in front of him (within 90 degrees of
-+    // his facing, the slide's) at a tick's end: a meeting counts from the
-+    // tick after it, with the ball still ahead along the slide. His own timer
-+    // is the reception's (DesireReceivePass sets 5 s, cleared when the slide
-+    // ends it; nm123 counted it and no backslide was possible). Until nm122
-+    // any gap within reach counted: frame 4621 of the test of 2026-12-03
-+    // evening slid head-on into a pass at 32/s (0.64 a tick), the ball passed
-+    // him within a tick and was lost.
 +    float fPickupFrom = pBall->m_tNoPickupTimer.GetSeconds() + fTick;
 +    for (float fTime = 0.0f; fTime <= fSlideTime + fDecelTime && fMeetTime < 0.0f; fTime += fTick)
 +    {
@@ -567,15 +648,15 @@ index 5e1f5981ba22..68fa22490a97 100644
 +        return false;
 +    }
 +
-+    // With the ball taken the slide slows down to a jog (ActionSlideAttack).
 +    BackslideJudgement judgement;
 +    JudgeBackslide(pFielder, v2Direction, fSpeed, GetJogSpeed(pTweaks), fSlideTime, fDecelTime,
-+        pBall->m_tPassTargetTimer.GetSeconds(), fReceptionLag, pHitFunc, &judgement);
-+    // Into one who wins (invincible, giant, sliding or hitting): not now.
++        pBall->m_tPassTargetTimer.GetSeconds(), fReceptionLag, fMeetTime, pHitFunc, &judgement);
 +    if (judgement.pWinner != NULL)
 +    {
 +        snprintf(pDesire->mszNote, sizeof(pDesire->mszNote),
-+            "it would run into %s, who wins (invincible, giant, sliding or hitting)", GetCarrierLabel(judgement.pWinner));
++            "it would run into %s, who wins (invincible, giant, hitting, or his slide wins: Defense Size %.2f against "
++            "%.2f, then the faster)", GetCarrierLabel(judgement.pWinner),
++            judgement.pWinner->GetTweaks()->GetDefenseSize(), pFielder->GetTweaks()->GetDefenseSize());
 +        return false;
 +    }
 +    char szEnd[40];
@@ -633,7 +714,7 @@ index 5e1f5981ba22..68fa22490a97 100644
 +}
 +#endif
 diff --git a/src/Game/AI/FielderDesireMachine.cpp b/src/Game/AI/FielderDesireMachine.cpp
-index 34d1fe20a2d2..0204cdba76ae 100644
+index b932a9d9f204..aa6077e0b613 100644
 --- a/src/Game/AI/FielderDesireMachine.cpp
 +++ b/src/Game/AI/FielderDesireMachine.cpp
 @@ -9,6 +9,7 @@
@@ -644,14 +725,12 @@ index 34d1fe20a2d2..0204cdba76ae 100644
  #include "Game/AI/DesireShoot.h"
  #include "Game/AI/DesireSlideAttack.h"
  #include "Game/AI/DesireSteering.h"
-@@ -199,6 +200,13 @@ void FielderDesireMachine::Initialize()
+@@ -199,6 +200,11 @@ void FielderDesireMachine::Initialize()
  
      DesireWaluigiWall* desire35 = new (8, false) DesireWaluigiWall();
      AddState(FIELDER_DESIRE_WALUIGI_WALL, desire35, true);
 +
 +#if defined(MSCHARGED_TWEAKS)
-+    // Port tweak "Nightmare CPU": only DesireReceivePass starts it, while the
-+    // tweak is on.
 +    DesireBackslide* backslide = new (8, false) DesireBackslide();
 +    AddState(FIELDER_DESIRE_BACKSLIDE, backslide, false);
 +#endif

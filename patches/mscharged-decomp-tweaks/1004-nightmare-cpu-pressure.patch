@@ -1,0 +1,1709 @@
+Subject: Nightmare CPU: pressure
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+The pressure on the pilot (1003): GetCarrierEarliestHit, the earliest
+moment an opponent or an item could hit a spot or a path. Each opponent's
+free time, run, chase, slide (and whether the carrier escapes it), tackle
+and reaction; items on the field and landing ones. Within one decision the
+opponents' free times and earliest hits are reused, and the check starts
+only where a hit first can come.
+
+diff --git a/include/Game/AI/Fielder.h b/include/Game/AI/Fielder.h
+index f7d76442d5dc..0695b4d1b9c6 100644
+--- a/include/Game/AI/Fielder.h
++++ b/include/Game/AI/Fielder.h
+@@ -504,6 +504,10 @@ public:
+         const nlVector3& v3FuturePosition, const nlVector3& v3OneTimerTarget,
+         float fAngle);
+     bool IsHitting() const;
++#if defined(MSCHARGED_TWEAKS)
++    // Nightmare CPU: whether he had his turn in this tick.
++    bool HasPilotUpdated() const { return m_bHasBeenUpdated; }
++#endif
+     bool IsSlideAttacking() const;
+     bool IsFrozenStateActive() const;
+     float GetMegaStrikeMeterPosition();
+diff --git a/include/Game/AI/Pilot.h b/include/Game/AI/Pilot.h
+index 812a406a8ce0..61f8719077c9 100644
+--- a/include/Game/AI/Pilot.h
++++ b/include/Game/AI/Pilot.h
+@@ -99,6 +99,14 @@ void PilotNote(cFielder* pFielder, const char* format, ...);
+ void PilotSkip(cFielder* pFielder, const char* format, ...);
+ // The numbers behind a decision, for the detail log only.
+ void PilotDetail(cFielder* pFielder, const char* format, ...);
++// The chance that nothing hits him running on until fBy; szWhat: the first hit.
++float GetPilotRunChance(cFielder* pFielder, const nlVector3& v3Velocity, float fBy, char* szWhat, int nWhatSize);
++// The chance that nothing hits him standing on a spot until fBy.
++float GetPilotSpotChance(cFielder* pFielder, const nlVector3& v3Spot, float fReactFrom, float fBy, char* szWhat,
++    int nWhatSize);
++// The chance that no opponent reaches a ball in the air in time; *ppWho: the likeliest.
++float GetPilotAirBallChance(cFielder* pFielder, const nlVector3& v3Point, float fReach, float fReactFrom, float fBy,
++    cFielder** ppWho, float* pThere);
+ #endif // MSCHARGED_TWEAKS
+ 
+ #endif // GAME_AI_PILOT_H
+diff --git a/src/Game/AI/DesireRunToNet.cpp b/src/Game/AI/DesireRunToNet.cpp
+index 8d23f2493f35..6da5e690b5b9 100644
+--- a/src/Game/AI/DesireRunToNet.cpp
++++ b/src/Game/AI/DesireRunToNet.cpp
+@@ -42,6 +42,9 @@
+ #include "Game/SAnim/pnSAnimController.h"
+ #include "Game/Team.h"
+ #include "Game/Terrain.h"
++#include "Game/PoseAccumulator.h"
++#include "Game/SHierarchy.h"
++#include "NL/nlString.h"
+ 
+ 
+ bool gDebugRunToNetSpaceSearch;
+@@ -148,6 +151,14 @@ inline void DesireRunToNet::SyncLog(
+ inline DesireRunToNet::~DesireRunToNet()
+ {
+ }
++// A safety buffer on every slide and hit contact.
++static float sDangerSafetyBuffer = 0.0f;
++// A slide takes the ball this far in front of the carrier; the look-ahead and
++// the deke's reaction time.
++static float sSlideBallReach = 0.8f;
++static float sDangerLookAhead = 1.0f;
++// Below level 5 a tackle is seen up to this much later per level.
++static float sDangerLatePerLevel = 0.02f;
+ static float sEvOwnHalfShotOn = 5.0f;
+ static float sEvRangeStrong = 20.6f;
+ static float sEvRangeMedium = 18.0f;
+@@ -197,13 +208,1387 @@ static float sEvNoisePerLevel = 0.0f;
+ static int sEvPassRecheckTicks = 3;
+ static float sEvThreatNear = 0.7f;
+ 
++static float GetCarrierSeconds(int nFrames)
++{
++    return (float)nFrames * FixedUpdateTask::GetPhysicsUpdateTick();
++}
++
++static float GetCarrierDistance(const nlVector3& v3From, const nlVector3& v3To)
++{
++    return nlSqrt(nlVec3DistanceSquared2D(v3From, v3To), true);
++}
++
++static float GetCarrierWidth(cFielder* pFielder)
++{
++    return GetScaledPlayerWidth(pFielder->GetTweaks(), pFielder->GetPlayerScale());
++}
++
++static bool IsCarrierOpponentActive(cFielder* pOpponent)
++{
++    return pOpponent != NULL && pOpponent->mbTangible && Incapacitated(pOpponent) <= 0.0f;
++}
++
++// A player's turbo speed with the ball, with speed items.
++static float GetCarrierRunSpeed(cFielder* pFielder)
++{
++    return pFielder->GetSpeedPowerupAdjusted(GetTurboWBSpeed(pFielder->GetTweaks()));
++}
++
++static float GetCarrierChaseSpeed(cFielder* pOpponent)
++{
++    return pOpponent->GetSpeedPowerupAdjusted(GetTurboSpeed(pOpponent->GetTweaks()));
++}
++
++// Each side's answers to tackles: the last shell and how late each
++// opponent's tackle is seen.
++struct PilotReaction
++{
++    int nLastShellFrame;
++    cFielder* pShellTarget;
++    float afLate[4];
++    signed char anLateKind[4];
++    // When the last shell reaches its target.
++    float fShellReach;
++};
++static PilotReaction sPilotReaction[2] = {
++    { -1000, NULL, { 0.0f, 0.0f, 0.0f, 0.0f }, { -1, -1, -1, -1 }, 0.0f },
++    { -1000, NULL, { 0.0f, 0.0f, 0.0f, 0.0f }, { -1, -1, -1, -1 }, 0.0f },
++};
++
++static PilotReaction* GetCarrierReaction(cFielder* pFielder)
++{
++    return &sPilotReaction[pFielder->m_pTeam->m_nSide & 1];
++}
++
++static void ResetPilotReaction(PilotReaction* pReaction)
++{
++    pReaction->pShellTarget = NULL;
++    pReaction->fShellReach = 0.0f;
++    for (int i = 0; i < 4; i++)
++    {
++        pReaction->anLateKind[i] = -1;
++    }
++}
++
++// A slide's speeds and times, read once for the loops that need its distance.
++struct CarrierSlide
++{
++    float fSpeed;
++    float fEndSpeed;
++    float fSlideTime;
++    float fDecelTime;
++};
++
++static void GetCarrierSlide(cFielder* pOpponent, CarrierSlide* pSlide)
++{
++    PlayerTweaks* pTweaks = pOpponent->GetTweaks();
++    pSlide->fSpeed = pOpponent->GetSlideAttackSpeed(0);
++    pSlide->fEndSpeed = pOpponent->m_pBall != NULL ? GetJogSpeed(pTweaks) : 1.0f;
++    pSlide->fSlideTime = GetSlideTime(pTweaks);
++    pSlide->fDecelTime = GetSlideDecelTime(pTweaks);
++}
++
++static float GetCarrierSlideDistance(const CarrierSlide& slide, float fTime)
++{
++    float fSpeed = slide.fSpeed;
++    float fEndSpeed = slide.fEndSpeed;
++    float fSlideTime = slide.fSlideTime;
++    float fDecelTime = slide.fDecelTime;
++    if (fTime <= fSlideTime)
++    {
++        return fSpeed * fTime;
++    }
++    float fSlowing = fTime - fSlideTime;
++    if (fSlowing > fDecelTime)
++    {
++        return -1.0f;
++    }
++    float fSlow = fDecelTime > 0.01f ? (fSpeed - fEndSpeed) / (2.0f * fDecelTime) : 0.0f;
++    return fSpeed * fTime - fSlow * fSlowing * fSlowing;
++}
++
++// How far a slide goes in all.
++static float GetCarrierSlideLength(const CarrierSlide& slide)
++{
++    return slide.fSpeed * slide.fSlideTime + 0.5f * (slide.fSpeed + slide.fEndSpeed) * slide.fDecelTime;
++}
++
++static float GetCarrierSlideDistance(cFielder* pOpponent, float fTime)
++{
++    CarrierSlide slide;
++    GetCarrierSlide(pOpponent, &slide);
++    return GetCarrierSlideDistance(slide, fTime);
++}
++
++// When an opponent can act again.
++static float GetOpponentFreeTime(cFielder* pOpponent);
++
++// Whether the carrier can run out of a slide the opponent starts as soon as he can.
++static bool CanCarrierEscapeSlide(cFielder* pFielder, cFielder* pOpponent, float fContact)
++{
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    const nlVector3& v3Velocity = pFielder->m_DetChar.m_v3Velocity;
++    const nlVector3& v3Opponent = pOpponent->m_DetChar.m_v3Position;
++    float fSpeed = sOutrunMinSpeed * GetCarrierRunSpeed(pFielder);
++    if (fSpeed < pFielder->m_DetChar.m_fActualSpeed)
++    {
++        fSpeed = pFielder->m_DetChar.m_fActualSpeed;
++    }
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    float fGoalX = fabsf(cField::GetGoalLineX(1U)) - 1.0f;
++    float fSideY = fabsf(cField::GetSidelineY(1U)) - 1.0f;
++    float fStart = GetOpponentFreeTime(pOpponent);
++    CarrierSlide slide;
++    GetCarrierSlide(pOpponent, &slide);
++    for (int n = 0; n * sDribbleStep < 0x10000; n++)
++    {
++        float fCos;
++        float fSin;
++        nlSinCos(&fSin, &fCos, (unsigned short)(n * sDribbleStep));
++        bool bEscapes = true;
++        for (float fTime = 0.0f; bEscapes; fTime += fTick)
++        {
++            float fReach = fTime < fStart ? 0.0f : GetCarrierSlideDistance(slide, fTime - fStart);
++            if (fReach < 0.0f)
++            {
++                break;
++            }
++            float fKeep = fTime < sOutrunTurnTime ? fTime : sOutrunTurnTime;
++            float fRun = fTime - fKeep;
++            float fX = v3Position.x + fKeep * v3Velocity.x + fRun * fSpeed * fCos;
++            float fY = v3Position.y + fKeep * v3Velocity.y + fRun * fSpeed * fSin;
++            float fDeltaX = fX - v3Opponent.x;
++            float fDeltaY = fY - v3Opponent.y;
++            bEscapes = fabsf(fX) < fGoalX && fabsf(fY) < fSideY
++                && nlSqrt(fDeltaX * fDeltaX + fDeltaY * fDeltaY, true) - fContact - sOutrunMargin > fReach;
++        }
++        if (bEscapes)
++        {
++            return true;
++        }
++    }
++    return false;
++}
++
++// When an opponent gets somewhere, at his quickest and his slowest reaction.
++struct OpponentArrival
++{
++    cFielder* pOpponent;
++    float fFast;
++    float fSlow;
++    bool bUnderWay;
++    // How much of fFast is his reaction (0: already over).
++    float fReaction;
++};
++
++// The first hit on a spot, every opponent's arrival and the first item's contact.
++struct CarrierHit
++{
++    cFielder* pOpponent;
++    const PowerupBase* pItem;
++    bool bUnderWay;
++    int nArrivals;
++    OpponentArrival aArrivals[4];
++    float fItem;
++};
++
++// The opponents react from now on (sReactCarrier: nothing new, they follow the carrier).
++static const float sReactCarrier = -99.0f;
++// fChanceBy: the latest time the chance is asked for (negative: none).
++static float GetCarrierEarliestHit(cFielder* pFielder, const nlVector3& v3Spot, const nlVector3& v3Velocity,
++    bool bItems, cFielder* const* apIgnore, int nIgnore, CarrierHit* pHit, char* szWhat, int nWhatSize,
++    float fItemsFrom = 0.0f, float fReactFrom = sReactCarrier, float fChanceBy = -1.0f);
++static float EvArrivalChance(float fBy, float fFast, float fSlow);
++static float EvChance(const OpponentArrival& arrival, float fBy);
++static float EvChance(const CarrierHit& hit, float fBy);
++
++float GetPilotRunChance(cFielder* pFielder, const nlVector3& v3Velocity, float fBy, char* szWhat, int nWhatSize)
++{
++    CarrierHit hit;
++    GetCarrierEarliestHit(pFielder, pFielder->m_DetChar.m_v3Position, v3Velocity, true, NULL, 0, &hit, szWhat,
++        nWhatSize, 0.0f, sReactCarrier, fBy);
++    return EvChance(hit, fBy);
++}
++
++float GetPilotSpotChance(cFielder* pFielder, const nlVector3& v3Spot, float fReactFrom, float fBy, char* szWhat,
++    int nWhatSize)
++{
++    CarrierHit hit;
++    nlVector3 v3Standing;
++    nlVec3Set(v3Standing, 0.0f, 0.0f, 0.0f);
++    GetCarrierEarliestHit(pFielder, v3Spot, v3Standing, true, NULL, 0, &hit, szWhat, nWhatSize, 0.0f, fReactFrom, fBy);
++    return EvChance(hit, fBy);
++}
++// The first tackle that reaches the carrier and who makes it; one he can
++// run out of does not count.
++static float GetCarrierDanger(cFielder* pFielder, cFielder** ppThreat, bool* pAttack)
++{
++    cFielder* apIgnore[4];
++    int nIgnore = 0;
++    CarrierHit hit;
++    float fDanger = 99.0f;
++    while (nIgnore < 4)
++    {
++        fDanger = GetCarrierEarliestHit(pFielder, pFielder->m_DetChar.m_v3Position, pFielder->m_DetChar.m_v3Velocity,
++            false, apIgnore, nIgnore, &hit, NULL, 0);
++        if (hit.pOpponent == NULL || hit.bUnderWay)
++        {
++            break;
++        }
++        float fContact = GetCarrierWidth(pFielder) + GetCarrierWidth(hit.pOpponent) + sDangerContactMargin
++            + sDangerSafetyBuffer;
++        if (!CanCarrierEscapeSlide(pFielder, hit.pOpponent, fContact))
++        {
++            break;
++        }
++        PilotDetail(pFielder, "danger: %s ignored (a hit in %.2f s, but every slide he can start, in %.2f s, is "
++                              "escaped)",
++            GetCarrierLabel(hit.pOpponent), fDanger,
++            GetOpponentFreeTime(hit.pOpponent));
++        apIgnore[nIgnore++] = hit.pOpponent;
++        hit.pOpponent = NULL;
++        fDanger = 99.0f;
++    }
++    *ppThreat = hit.pOpponent;
++    *pAttack = hit.bUnderWay;
++    return hit.pOpponent != NULL ? fDanger : 99.0f;
++}
++
++// Items: shells, bananas and Bob-ombs hit anyone they touch who is not
++// intangible. The margin, the look-ahead and a Bob-omb's mine time.
++static float sItemMargin = 0.3f;
++static float sItemLookAhead = 1.5f;
++static float sBobombMineTime = 0.5f;
++static float sBobombBlastExtra = 0.1f;
++extern float gSmallBobombExplosionRadius;
++extern float gMediumBobombExplosionRadius;
++extern float gLargeBobombExplosionRadius;
++
++struct CarrierItem
++{
++    PowerupBase* pItem;
++    // A red shell homing on the carrier.
++    bool bHoming;
++    float fReach;
++    // When it can touch: shells and bananas from now, a Bob-omb's blast while
++    // it is a mine.
++    float fFrom;
++    float fUntil;
++};
++
++static const char* GetCarrierItemName(const PowerupBase* pItem)
++{
++    static const char* sNames[] = { "green shell", "red shell", "spiny shell", "freeze shell", "banana", "Bob-omb" };
++    int nType = pItem->m_eType;
++    return nType >= 0 && nType < (int)(sizeof(sNames) / sizeof(sNames[0])) ? sNames[nType] : "item";
++}
++
++// An item as a threat to the carrier; false when it cannot touch him.
++static bool GetCarrierItem(cFielder* pFielder, int i, CarrierItem* pOut)
++{
++    PowerupBase* pItem = g_pPowerups[i];
++    if (pItem == NULL || pItem->m_bShouldDestroy || !pItem->m_bVisible || pItem->mtMotionFreezeTimer.m_uPackedTime != 0
++        || pItem->m_eType < POWER_UP_GREEN_SHELL || pItem->m_eType > POWER_UP_BOBOMB
++        || (pItem->m_pThrower == pFielder && pItem->mtNoHitTimer.m_uPackedTime != 0))
++    {
++        return false;
++    }
++    pOut->pItem = pItem;
++    pOut->bHoming = pItem->m_eType == POWER_UP_RED_SHELL && pItem->m_pTarget == pFielder;
++    pOut->fReach = pItem->GetRadius();
++    pOut->fFrom = 0.0f;
++    pOut->fUntil = sItemLookAhead;
++    if (pItem->m_eType == POWER_UP_BOBOMB)
++    {
++        Bobomb* pBobomb = (Bobomb*)pItem;
++        float fLand = 0.0f;
++        if (!pBobomb->mbIsMine && pItem->m_v3Position.z > 0.0f)
++        {
++            float fGravity = pItem->m_pPhysicsObject->GetGravity();
++            float fZ = pItem->m_v3Position.z;
++            float fVz = pItem->m_v3Velocity.z;
++            if (fGravity < -0.01f)
++            {
++                float fDisc = fVz * fVz - 2.0f * fGravity * fZ;
++                fLand = (-fVz - nlSqrt(fDisc > 0.0f ? fDisc : 0.0f, true)) / fGravity;
++                fLand = fLand > 0.0f ? fLand : 0.0f;
++            }
++        }
++        pOut->fFrom = fLand;
++        pOut->fUntil = (pBobomb->mbIsMine ? pBobomb->m_fMineTimeRemaining : fLand + sBobombMineTime) + sBobombBlastExtra;
++        pOut->fReach = pItem->meSize == POWERUPSIZE_SMALL ? gSmallBobombExplosionRadius
++            : pItem->meSize == POWERUPSIZE_MEDIUM         ? gMediumBobombExplosionRadius
++                                                          : gLargeBobombExplosionRadius;
++    }
++    return true;
++}
++
++// Where the item is after a time.
++static void GetCarrierItemPosition(const CarrierItem& item, float fTime, nlVector3* pPosition)
++{
++    const PowerupBase* pItem = item.pItem;
++    bool bMoves = pItem->m_eType != POWER_UP_BANANA && pItem->m_eType != POWER_UP_BOBOMB;
++    nlVec3Set(*pPosition, pItem->m_v3Position.x + (bMoves ? fTime * pItem->m_v3Velocity.x : 0.0f),
++        pItem->m_v3Position.y + (bMoves ? fTime * pItem->m_v3Velocity.y : 0.0f), 0.0f);
++}
++
++// A teleport's landing must stay clear of items from just before to this
++// long after the arrival.
++static float sLandingItemBefore = 0.1f;
++static float sLandingItemAfter = 0.5f;
++
++static bool IsCarrierLandingItemClear(cFielder* pFielder, const nlVector3& v3Landing, float fArrival)
++{
++    float fWidth = GetCarrierWidth(pFielder);
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    for (int i = 0; i < 25; i++)
++    {
++        CarrierItem item;
++        if (!GetCarrierItem(pFielder, i, &item))
++        {
++            continue;
++        }
++        float fFrom = fArrival - sLandingItemBefore;
++        float fUntil = fArrival + sLandingItemAfter;
++        fFrom = fFrom > item.fFrom - 0.2f ? fFrom : item.fFrom - 0.2f;
++        fUntil = fUntil < item.fUntil ? fUntil : item.fUntil;
++        for (float fTime = fFrom; fTime <= fUntil; fTime += fTick)
++        {
++            nlVector3 v3Item;
++            GetCarrierItemPosition(item, fTime, &v3Item);
++            if (GetCarrierDistance(v3Landing, v3Item) <= item.fReach + fWidth + sItemMargin)
++            {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++// Where the spot is after some ticks: on the path, else moving straight.
++static void GetCarrierSpotAt(const nlVector3& v3Spot, const nlVector3& v3Velocity, const DribblePath* pPath, int nTick,
++    float fTime, float* pX, float* pY)
++{
++    if (pPath != NULL)
++    {
++        int nPoint = nTick < pPath->nPoints ? nTick : pPath->nPoints - 1;
++        *pX = pPath->afX[nPoint];
++        *pY = pPath->afY[nPoint];
++        return;
++    }
++    *pX = v3Spot.x + fTime * v3Velocity.x;
++    *pY = v3Spot.y + fTime * v3Velocity.y;
++}
++
++// When an item touches a moving spot (large: not within the look-ahead).
++static float GetSpotItemContact(cFielder* pFielder, const CarrierItem& item, const nlVector3& v3Position,
++    const nlVector3& v3Velocity, float fFrom = 0.0f, const DribblePath* pPath = NULL)
++{
++    float fContact = item.fReach + GetCarrierWidth(pFielder) + sItemMargin;
++    const PowerupBase* pItem = item.pItem;
++    if (item.bHoming)
++    {
++        float fDX = v3Position.x - pItem->m_v3Position.x;
++        float fDY = v3Position.y - pItem->m_v3Position.y;
++        float fDistance = nlSqrt(fDX * fDX + fDY * fDY, true);
++        float fSpeed = nlSqrt(pItem->m_v3Velocity.x * pItem->m_v3Velocity.x
++                + pItem->m_v3Velocity.y * pItem->m_v3Velocity.y, true);
++        float fAway = fDistance > 0.01f ? (v3Velocity.x * fDX + v3Velocity.y * fDY) / fDistance : 0.0f;
++        if (fDistance <= fContact)
++        {
++            return 0.0f;
++        }
++        float fTime = fSpeed - fAway > 0.1f ? (fDistance - fContact) / (fSpeed - fAway) : 99.0f;
++        fTime = fTime > fFrom ? fTime : fFrom;
++        return fTime <= sItemLookAhead ? fTime : 99.0f;
++    }
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    float fUntil = item.fUntil < sItemLookAhead ? item.fUntil : sItemLookAhead;
++    for (float fTime = item.fFrom > fFrom ? item.fFrom : fFrom; fTime <= fUntil; fTime += fTick)
++    {
++        int nTick = pPath != NULL ? (int)(fTime / fTick + 0.5f) : 0;
++        if (pPath != NULL && nTick >= pPath->nPoints)
++        {
++            break;
++        }
++        nlVector3 v3Item;
++        GetCarrierItemPosition(item, fTime, &v3Item);
++        float fSpotX;
++        float fSpotY;
++        GetCarrierSpotAt(v3Position, v3Velocity, pPath, nTick, fTime, &fSpotX, &fSpotY);
++        float fX = fSpotX - v3Item.x;
++        float fY = fSpotY - v3Item.y;
++        if (fX * fX + fY * fY <= fContact * fContact)
++        {
++            return fTime;
++        }
++    }
++    return 99.0f;
++}
++
++// When the item touches the carrier keeping his motion.
++static float GetCarrierItemContact(cFielder* pFielder, const CarrierItem& item)
++{
++    return GetSpotItemContact(pFielder, item, pFielder->m_DetChar.m_v3Position, pFielder->m_DetChar.m_v3Velocity);
++}
++
++// An opponent's reaction to the carrier: his quickest and slowest reaction
++// time, depending on who moves him (the human, the player he would switch to,
++// or the game's AI).
++struct OpponentReaction
++{
++    float fFast;
++    float fSlow;
++    const char* szWho;
++};
++static const OpponentReaction sReactControlled = { 0.15f, 0.50f, "controlled" };
++static const OpponentReaction sReactNextSwitch = { 0.20f, 0.70f, "next switch" };
++static const OpponentReaction sReactTeammate = { 0.30f, 1.00f, "teammate" };
++static const OpponentReaction sReactCpuTeam = { 0.10f, 0.80f, "CPU" };
++// The chance falls over at least this long.
++static float sReactLeastWindow = 0.1f;
++// The time to get up after a slide.
++static float sSlideGetUpTime = 0.1f;
++extern float gHitLowTerrainAnimSpeed;
++extern float gHitHighTerrainAnimSpeed;
++static float sPressureHorizon = 2.0f;
++
++// Each fielder's hit reach per animation frame, from the hit animation's root
++// motion (Yoshi's tongue instead).
++enum
++{
++    PILOT_HIT_FRAMES = 40,
++};
++struct PilotHitTable
++{
++    cFielder* pFielder;
++    int nFrames;
++    float afReach[PILOT_HIT_FRAMES];
++    float fMax;
++};
++static PilotHitTable sPilotHitTables[2][4];
++
++static const PilotHitTable& GetPilotHitTable(cFielder* pOpponent)
++{
++    int nID = pOpponent->m_DetPlayer.m_ID;
++    PilotHitTable& table = sPilotHitTables[pOpponent->m_pTeam->m_nSide & 1][nID >= 0 && nID < 4 ? nID : 0];
++    if (table.pFielder == pOpponent && table.nFrames > 0)
++    {
++        return table;
++    }
++    table.pFielder = pOpponent;
++    table.nFrames = 0;
++    table.fMax = 0.0f;
++    cSAnim* pAnim = pOpponent->m_pAnimInventory->GetAnim(0x67);
++    if (pAnim == NULL || pAnim->GetNumFrames() < 1.0f)
++    {
++        return table;
++    }
++    int nFrames = (int)pAnim->GetNumFrames() + 1;
++    nFrames = nFrames < PILOT_HIT_FRAMES ? nFrames : PILOT_HIT_FRAMES;
++    bool bTongue = pOpponent->m_DetChar.m_eCharacterClass == YOSHI;
++    int nJoint = bTongue ? pOpponent->m_pPoseAccumulator->GetBaseHierarchy()->GetNodeIndexByID(
++                     nlStringLowerHash("bip01 Ponytail12"))
++                         : -1;
++    int nFrom = bTongue ? 2 : 0;
++    nlVector3 v3From;
++    nlVec3Set(v3From, 0.0f, 0.0f, 0.0f);
++    for (int f = 0; f < nFrames; f++)
++    {
++        table.afReach[f] = 0.0f;
++        if (f < nFrom)
++        {
++            continue;
++        }
++        float fTime = (float)f / pAnim->GetNumFrames();
++        fTime = fTime < 1.0f ? fTime : 1.0f;
++        nlVector3 v3At;
++        if (bTongue)
++        {
++            pOpponent->GetJointPositionFuture(&v3At, 0x67, nJoint, fTime, true, true, true, true);
++        }
++        else
++        {
++            pAnim->GetRootTrans(fTime, &v3At);
++        }
++        if (f == nFrom)
++        {
++            v3From = v3At;
++        }
++        nlVector3 v3Delta;
++        nlVec3Set(v3Delta, v3At.x - v3From.x, v3At.y - v3From.y, v3At.z - v3From.z);
++        table.afReach[f] = nlVec3Length(v3Delta);
++        table.fMax = table.afReach[f] > table.fMax ? table.afReach[f] : table.fMax;
++    }
++    table.nFrames = nFrames;
++    return table;
++}
++
++// How far an opponent's hit reaches at a frame of it.
++static float GetPilotHitReach(cFielder* pOpponent, float fFrame)
++{
++    const PilotHitTable& table = GetPilotHitTable(pOpponent);
++    if (table.nFrames < 1)
++    {
++        return 0.0f;
++    }
++    float fAt = fFrame > 0.0f ? fFrame : 0.0f;
++    int nAt = (int)fAt;
++    if (nAt >= table.nFrames - 1)
++    {
++        return table.afReach[table.nFrames - 1] * pOpponent->m_DetChar.m_fMovementScale;
++    }
++    float fShare = fAt - (float)nAt;
++    return (table.afReach[nAt] + fShare * (table.afReach[nAt + 1] - table.afReach[nAt]))
++        * pOpponent->m_DetChar.m_fMovementScale;
++}
++
++// The farthest his hit reaches.
++static float GetPilotHitReachMax(cFielder* pOpponent)
++{
++    return GetPilotHitTable(pOpponent).fMax * pOpponent->m_DetChar.m_fMovementScale;
++}
++
++// How many frames an opponent's hit under way is ahead of his body, since the
++// fielders update in a shuffled order.
++static float GetPilotHitAhead(cFielder* pOpponent, float fPlayback, nlVector3* pBody)
++{
++    if (!pOpponent->HasPilotUpdated())
++    {
++        return 0.0f;
++    }
++    pOpponent->m_pPhysicsCharacter->GetCharacterPositionXY(pBody);
++    return FixedUpdateTask::GetPhysicsUpdateTick() * 30.0f * fPlayback;
++}
++
++// The frame rate of a new hit.
++static float GetPilotHitFrameRate()
++{
++    return 30.0f
++        * InterpolateRangeClamped(gHitLowTerrainAnimSpeed, gHitHighTerrainAnimSpeed, 0.35f, 0.75f,
++            g_pGame->mpTerrain->GetSpeedFactor());
++}
++
++// How far an opponent runs in a time, accelerating up to his top speed.
++static float GetOpponentRunDistance(float fTime, float fStartSpeed, float fMaxSpeed, float fAccel, float fAccelTime)
++{
++    if (fTime <= 0.0f)
++    {
++        return 0.0f;
++    }
++    if (fTime <= fAccelTime)
++    {
++        return fStartSpeed * fTime + 0.5f * fAccel * fTime * fTime;
++    }
++    return fStartSpeed * fAccelTime + 0.5f * fAccel * fAccelTime * fAccelTime + fMaxSpeed * (fTime - fAccelTime);
++}
++
++// Results asked for again within one decision are cached for it; each
++// decision is an epoch.
++static int snPilotEpoch = 1;
++static int snPilotEpochFrame = -1;
++
++static void BeginPilotEpoch()
++{
++    snPilotEpoch++;
++    snPilotEpochFrame = GetFixedUpdateTask()->GetFrame();
++}
++
++static bool IsPilotEpoch(int nEpoch)
++{
++    return nEpoch == snPilotEpoch && snPilotEpochFrame == GetFixedUpdateTask()->GetFrame();
++}
++
++static float ComputeOpponentFreeTime(cFielder* pOpponent);
++struct PilotFreeTimeEntry
++{
++    cFielder* pOpponent;
++    int nEpoch;
++    float fFree;
++};
++static PilotFreeTimeEntry sPilotFreeTimes[10];
++
++static float GetOpponentFreeTime(cFielder* pOpponent)
++{
++    int nFree = -1;
++    for (int i = 0; i < 10; i++)
++    {
++        PilotFreeTimeEntry& entry = sPilotFreeTimes[i];
++        if (entry.pOpponent == pOpponent && IsPilotEpoch(entry.nEpoch))
++        {
++            return entry.fFree;
++        }
++        if (nFree < 0 && !IsPilotEpoch(entry.nEpoch))
++        {
++            nFree = i;
++        }
++    }
++    float fFree = ComputeOpponentFreeTime(pOpponent);
++    if (nFree >= 0)
++    {
++        sPilotFreeTimes[nFree].pOpponent = pOpponent;
++        sPilotFreeTimes[nFree].nEpoch = snPilotEpoch;
++        sPilotFreeTimes[nFree].fFree = fFree;
++    }
++    return fFree;
++}
++
++static float ComputeOpponentFreeTime(cFielder* pOpponent)
++{
++    float fFree = 0.0f;
++    DesireFrozen* pFrozen = (DesireFrozen*)GetConcurrentState(pOpponent->m_pAIContext->mScriptMachine,
++        FIELDER_DESIRE_FROZEN);
++    if (pOpponent->IsFrozenStateActive() && pFrozen != NULL && pFrozen->mMaxDuration > 0.0f)
++    {
++        float fRest = pFrozen->mMaxDuration - pFrozen->mAgeTimer.GetSeconds();
++        fFree = fRest > fFree ? fRest : fFree;
++    }
++    float fFire = pOpponent->m_DetPlayer.m_tFireTimer.GetSeconds();
++    fFree = fFire > fFree ? fFire : fFree;
++    if (pOpponent->IsSlideAttacking())
++    {
++        float fRest = pOpponent->m_DetPlayer.m_tSlideAttackTimer.GetSeconds() + sSlideGetUpTime;
++        if (pOpponent->m_eSlideAttackState == SLIDE_ATTACK_SLIDING)
++        {
++            fRest += GetSlideDecelTime(pOpponent->GetTweaks());
++        }
++        fFree = fRest > fFree ? fRest : fFree;
++    }
++    int nAction = pOpponent->m_eActionState;
++    cPN_SAnimController* pAnim = pOpponent->m_pCurrentAnimController;
++    if (nAction != ACTION_RUNNING && nAction != ACTION_IDLE_TURN && nAction != ACTION_WAIT
++        && nAction != ACTION_NEED_ACTION && pAnim != NULL && pAnim->m_pSAnim != NULL)
++    {
++        float fPlayback = pAnim->m_fPlaybackSpeedScale > 0.01f ? pAnim->m_fPlaybackSpeedScale : 1.0f;
++        float fRest = (1.0f - pAnim->get_fTime()) * pAnim->m_pSAnim->GetDuration() / fPlayback;
++        if (nAction == ACTION_HIT)
++        {
++            fRest -= 0.5f * pOpponent->m_pAnimInventory->GetBlendTime(4) / fPlayback;
++        }
++        fFree = fRest > fFree ? fRest : fFree;
++    }
++    return fFree;
++}
++
++// What an opponent reaches the spot with: slides and hits against a fielder,
++// slides or his body against the ball, only his body against a ball in the air.
++enum eOpponentReach
++{
++    OPPONENT_REACH_FIELDER,
++    OPPONENT_REACH_BALL,
++    OPPONENT_REACH_AIR_BALL,
++};
++
++// The earliest time an opponent could hit a spot. fSpotWidth: the width of
++// what is hit; pPath: the spot moves along the Dribble's path.
++static float ComputeOpponentHitTime(float fSpotWidth, cFielder* pOpponent, const nlVector3& v3Spot,
++    const nlVector3& v3Velocity, eOpponentReach eReach, bool* pUnderWay, float fReact, float fPress, float fUntil,
++    const DribblePath* pPath, int* pSteps);
++
++// The time until a shell thrown at this opponent reaches him (0: none); he is
++// left out of the pressure until then.
++static float GetOpponentShellWait(cFielder* pOpponent)
++{
++    const PilotReaction& reaction = sPilotReaction[pOpponent->m_pTeam->GetOtherTeam()->m_nSide & 1];
++    if (reaction.pShellTarget != pOpponent)
++    {
++        return 0.0f;
++    }
++    int nSince = GetFixedUpdateTask()->GetFrame() - reaction.nLastShellFrame;
++    float fLeft = reaction.fShellReach - GetCarrierSeconds(nSince);
++    return nSince >= 0 && fLeft > 0.0f ? fLeft : 0.0f;
++}
++
++// Who controls each player on the opponents' team, per epoch.
++struct OpponentControl
++{
++    int nEpoch;
++    bool bHuman;
++    bool abNext[4];
++};
++static OpponentControl sOpponentControl[2];
++
++// How fast an opponent reacts: the human, the player the human would switch
++// to next, or the game's AI.
++static const OpponentReaction& GetOpponentReaction(cFielder* pOpponent, const nlVector3& v3Spot)
++{
++    if (pOpponent->GetGlobalPad() != NULL)
++    {
++        return sReactControlled;
++    }
++    cTeam* pTeam = pOpponent->m_pTeam;
++    OpponentControl& control = sOpponentControl[pTeam->m_nSide & 1];
++    if (!IsPilotEpoch(control.nEpoch))
++    {
++        control.nEpoch = snPilotEpoch;
++        control.bHuman = false;
++        for (int i = 0; i < 4; i++)
++        {
++            cFielder* pFielder = pTeam->GetFielder(i);
++            bool bPad = pFielder != NULL && pFielder->GetGlobalPad() != NULL;
++            control.bHuman = control.bHuman || bPad;
++            control.abNext[i] = pFielder != NULL && !bPad && !pFielder->IsFallenDown() && !pFielder->IsStuck()
++                && !pFielder->IsShattered();
++        }
++    }
++    if (!control.bHuman)
++    {
++        return sReactCpuTeam;
++    }
++    cFielder* pNext = NULL;
++    float fNearest = 0.0f;
++    for (int i = 0; i < 4; i++)
++    {
++        if (!control.abNext[i])
++        {
++            continue;
++        }
++        cFielder* pFielder = pTeam->GetFielder(i);
++        float fX = pFielder->m_DetChar.m_v3Position.x - v3Spot.x;
++        float fY = pFielder->m_DetChar.m_v3Position.y - v3Spot.y;
++        float fApartSq = fX * fX + fY * fY;
++        if (pNext == NULL || fApartSq < fNearest)
++        {
++            pNext = pFielder;
++            fNearest = fApartSq;
++        }
++    }
++    return pNext == pOpponent ? sReactNextSwitch : sReactTeammate;
++}
++
++// An opponent's earliest hit on a spot, with his quickest or slowest reaction.
++static float GetOpponentHitTime(float fSpotWidth, cFielder* pOpponent, const nlVector3& v3Spot,
++    const nlVector3& v3Velocity, eOpponentReach eReach, bool* pUnderWay, float fReactFrom = sReactCarrier,
++    const DribblePath* pPath = NULL, bool bSlow = false, float fUntil = 99.0f)
++{
++    const OpponentReaction& reaction = GetOpponentReaction(pOpponent, v3Spot);
++    bool bCarrier = fReactFrom <= sReactCarrier;
++    float fReact = (bCarrier ? 0.0f : fReactFrom) + (bSlow ? reaction.fSlow : reaction.fFast);
++    fReact = fReact > 0.0f ? fReact : 0.0f;
++    int nSteps = 0;
++    float fTime = ComputeOpponentHitTime(fSpotWidth, pOpponent, v3Spot, v3Velocity, eReach, pUnderWay, fReact,
++        bCarrier && !bSlow ? 0.0f : fReact, fUntil, pPath, &nSteps);
++    CountNightmareHitCheck(nSteps);
++    float fShell = GetOpponentShellWait(pOpponent);
++    if (fTime < fShell)
++    {
++        fTime = fShell;
++        *pUnderWay = false;
++    }
++    return fTime;
++}
++
++// An opponent's arrival at a spot for the chance to be done in time.
++static OpponentArrival GetOpponentArrival(float fSpotWidth, cFielder* pOpponent, const nlVector3& v3Spot,
++    const nlVector3& v3Velocity, eOpponentReach eReach, float fBy, float fReactFrom = sReactCarrier,
++    const DribblePath* pPath = NULL, float fUntil = 99.0f)
++{
++    OpponentArrival arrival;
++    arrival.pOpponent = pOpponent;
++    float fSeen = fReactFrom <= sReactCarrier ? 0.0f : fReactFrom;
++    float fReact = fSeen + GetOpponentReaction(pOpponent, v3Spot).fFast;
++    arrival.fReaction = (fReact > 0.0f ? fReact : 0.0f) - (fSeen > 0.0f ? fSeen : 0.0f);
++    arrival.fFast = GetOpponentHitTime(fSpotWidth, pOpponent, v3Spot, v3Velocity, eReach, &arrival.bUnderWay,
++        fReactFrom, pPath, false, fUntil + arrival.fReaction);
++    arrival.fSlow = 99.0f;
++    if (arrival.fFast < fBy && !arrival.bUnderWay)
++    {
++        bool bUnderWay;
++        arrival.fSlow = GetOpponentHitTime(fSpotWidth, pOpponent, v3Spot, v3Velocity, eReach, &bUnderWay, fReactFrom,
++            pPath, true);
++        if (arrival.fSlow >= 90.0f)
++        {
++            const OpponentReaction& reaction = GetOpponentReaction(pOpponent, v3Spot);
++            arrival.fSlow = arrival.fFast + reaction.fSlow - reaction.fFast;
++        }
++    }
++    return arrival;
++}
++
++// What turning along an arc costs a runner against running straight, in seconds.
++static float GetOpponentTurnLoss(cFielder* pOpponent, int nTurn)
++{
++    float fTurnSpeed = GetRunTurnSpeed(pOpponent->GetTweaks());
++    if (nTurn <= 0 || fTurnSpeed < 1.0f)
++    {
++        return 0.0f;
++    }
++    static const float sRadians = 6.2831853f / 65536.0f;
++    float fCos;
++    float fSin;
++    nlSinCos(&fSin, &fCos, (unsigned short)nTurn);
++    return ((float)nTurn * sRadians - fSin) / (fTurnSpeed * sRadians);
++}
++
++static float GetPilotWallRoom(float fX, float fY);
++
++// Where a slide under way ends, stopped at the wall.
++static void GetPilotSlideEnd(cFielder* pOpponent, nlVector3* pEnd)
++{
++    *pEnd = pOpponent->m_DetChar.m_v3Position;
++    const nlVector3& v3Motion = pOpponent->m_DetChar.m_v3Velocity;
++    float fSpeed = nlSqrt(v3Motion.x * v3Motion.x + v3Motion.y * v3Motion.y, true);
++    if (!pOpponent->IsSlideAttacking() || fSpeed < 0.1f)
++    {
++        return;
++    }
++    CarrierSlide slide;
++    GetCarrierSlide(pOpponent, &slide);
++    float fTimer = pOpponent->m_DetPlayer.m_tSlideAttackTimer.GetSeconds();
++    float fDecel = GetSlideDecelTime(pOpponent->GetTweaks());
++    float fWay = pOpponent->m_eSlideAttackState == SLIDE_ATTACK_SLIDING
++        ? fSpeed * fTimer + 0.5f * (fSpeed + slide.fEndSpeed) * fDecel
++        : 0.5f * (fSpeed + slide.fEndSpeed) * fTimer;
++    float fCos = v3Motion.x / fSpeed;
++    float fSin = v3Motion.y / fSpeed;
++    float fWidth = GetCarrierWidth(pOpponent);
++    float fStep = 0.1f;
++    for (float fGone = fStep; fGone <= fWay + 0.001f; fGone += fStep)
++    {
++        float fX = pEnd->x + fStep * fCos;
++        float fY = pEnd->y + fStep * fSin;
++        if (GetPilotWallRoom(fX, fY) < fWidth)
++        {
++            break;
++        }
++        pEnd->x = fX;
++        pEnd->y = fY;
++    }
++}
+ 
++// The hit time's search skips the ticks in which nobody can be there yet;
++// the slack for the estimate.
++static float sHitBoundSlack = 0.1f;
++
++// Skip every tick.
++static const int PILOT_SKIP_ALL = 1000;
++
++// The ticks a gap holds that closes by at most fStep each.
++static int GetPilotGapTicks(float fGap, float fStep)
++{
++    if (fGap <= 0.0f)
++    {
++        return 0;
++    }
++    return fGap < (float)PILOT_SKIP_ALL * fStep ? (int)(fGap / fStep) + 1 : PILOT_SKIP_ALL;
++}
++
++// The bound for skipping ticks without a hit.
++struct PilotHitBound
++{
++    nlVector3 v3From;
++    nlVector3 v3Motion;
++    nlVector3 v3React;
++    bool bBody;
++    float fContact;
++    float fNowUntil;
++    float fNowReach;
++    float fReacted;
++    float fReach;
++    float fFastest;
++    float fSpotSpeed;
++    float fSpeed;
++};
+ 
++// The ticks without a hit for sure (0: to be judged).
++static int GetPilotHitSkip(const PilotHitBound& bound, float fTime, float fSpotX, float fSpotY, float fTick)
++{
++    float fX = fSpotX - bound.v3React.x;
++    float fY = fSpotY - bound.v3React.y;
++    float fGap = sqrtf(fX * fX + fY * fY) - bound.fReach - sHitBoundSlack;
++    float fSince = fTime - bound.fReacted;
++    float fClose = bound.fSpotSpeed + bound.fFastest;
++    int nSkip;
++    if (fSince >= 0.0f)
++    {
++        nSkip = GetPilotGapTicks(fGap - bound.fFastest * fSince, fTick * fClose);
++    }
++    else
++    {
++        float fFrom = (fGap - bound.fFastest * fSince) / fClose;
++        nSkip = (int)((fFrom > -fSince ? fFrom : -fSince) / fTick);
++    }
++    if (nSkip > 0 && fTime < bound.fNowUntil)
++    {
++        fX = fSpotX - bound.v3From.x;
++        fY = fSpotY - bound.v3From.y;
++        int nNow = GetPilotGapTicks(sqrtf(fX * fX + fY * fY) - bound.fNowReach - sHitBoundSlack,
++            fTick * bound.fSpotSpeed);
++        nSkip = nNow < nSkip ? nNow : nSkip;
++    }
++    if (nSkip > 0 && bound.bBody && fSince < 0.0f)
++    {
++        fX = fSpotX - bound.v3From.x - fTime * bound.v3Motion.x;
++        fY = fSpotY - bound.v3From.y - fTime * bound.v3Motion.y;
++        int nBody = GetPilotGapTicks(sqrtf(fX * fX + fY * fY) - bound.fContact - sHitBoundSlack,
++            fTick * (bound.fSpotSpeed + bound.fSpeed));
++        nSkip = nBody < nSkip ? nBody : nSkip;
++    }
++    return nSkip;
++}
+ 
++static float ComputeOpponentHitTime(float fSpotWidth, cFielder* pOpponent, const nlVector3& v3Spot,
++    const nlVector3& v3Velocity, eOpponentReach eReach, bool* pUnderWay, float fReact, float fPress, float fUntil,
++    const DribblePath* pPath, int* pSteps)
++{
++    *pUnderWay = false;
++    bool bHit = eReach == OPPONENT_REACH_FIELDER;
++    const nlVector3& v3Opponent = pOpponent->m_DetChar.m_v3Position;
++    float fContact = fSpotWidth + GetCarrierWidth(pOpponent) + sDangerContactMargin + sDangerSafetyBuffer;
++    float fSlideWidth = bHit && sSlideBallReach > fSpotWidth ? sSlideBallReach : fSpotWidth;
++    float fSlideContact = fSlideWidth + GetCarrierWidth(pOpponent) + sDangerContactMargin + sDangerSafetyBuffer;
++    float fUnderWayWidth = sSlideBallReach > fSpotWidth ? sSlideBallReach : fSpotWidth;
++    float fUnderWayContact = fUnderWayWidth + GetCarrierWidth(pOpponent) + sDangerContactMargin + sDangerSafetyBuffer;
++    float fDeltaX = v3Opponent.x - v3Spot.x;
++    float fDeltaY = v3Opponent.y - v3Spot.y;
++    float fDistance = nlSqrt(fDeltaX * fDeltaX + fDeltaY * fDeltaY, true);
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    const nlVector3& v3SlideMotion = pOpponent->m_DetChar.m_v3Velocity;
++    if (eReach == OPPONENT_REACH_AIR_BALL)
++    {
++    }
++    else if (pOpponent->IsSlideAttacking() && pPath != NULL)
++    {
++        *pUnderWay = true;
++        const nlVector3& v3Slide = v3SlideMotion;
++        float fSlideLength = GetSlideTime(pOpponent->GetTweaks()) + GetSlideDecelTime(pOpponent->GetTweaks());
++        for (int nTick = 0; nTick < pPath->nPoints; nTick++)
++        {
++            float fTime = (float)nTick * fTick;
++            if (fTime > sDangerLookAhead || fTime > fSlideLength)
++            {
++                break;
++            }
++            float fX = pPath->afX[nTick] - (v3Opponent.x + fTime * v3Slide.x);
++            float fY = pPath->afY[nTick] - (v3Opponent.y + fTime * v3Slide.y);
++            float fApartSq = fX * fX + fY * fY;
++            bool bAhead = fX * v3Slide.x + fY * v3Slide.y > 0.0f;
++            if (fApartSq <= fContact * fContact || (bAhead && fApartSq <= fUnderWayContact * fUnderWayContact))
++            {
++                return fTime;
++            }
++        }
++        *pUnderWay = false;
++    }
++    else if (pOpponent->IsSlideAttacking())
++    {
++        *pUnderWay = true;
++        float fVelX = pOpponent->m_DetChar.m_v3Velocity.x - v3Velocity.x;
++        float fVelY = pOpponent->m_DetChar.m_v3Velocity.y - v3Velocity.y;
++        float fA = fVelX * fVelX + fVelY * fVelY;
++        float fB = 2.0f * (fDeltaX * fVelX + fDeltaY * fVelY);
++        float fC = fDistance * fDistance - fUnderWayContact * fUnderWayContact;
++        bool bAhead = -(fDeltaX * v3SlideMotion.x + fDeltaY * v3SlideMotion.y) > 0.0f;
++        if (fC <= 0.0f && (bAhead || fDistance <= fContact))
++        {
++            return 0.0f;
++        }
++        float fDisc = fB * fB - 4.0f * fA * fC;
++        float fTime = fC <= 0.0f || fA < 0.0001f || fDisc < 0.0f || fB >= 0.0f ? 99.0f
++                                                                             : (-fB - nlSqrt(fDisc, true)) / (2.0f * fA);
++        float fSlideLength = GetSlideTime(pOpponent->GetTweaks()) + GetSlideDecelTime(pOpponent->GetTweaks());
++        if (fTime <= sDangerLookAhead && fTime <= fSlideLength)
++        {
++            return fTime;
++        }
++        *pUnderWay = false;
++    }
++    if (bHit && pOpponent->m_eActionState == ACTION_HIT)
++    {
++        cPN_SAnimController* pAnim = pOpponent->m_pCurrentAnimController;
++        float fFrameNow = pAnim->m_fTime * pAnim->m_pSAnim->m_nNumKeys;
++        bool bEffective = fFrameNow <= GetHitEffectiveLastFrame(pOpponent->GetTweaks());
++        *pUnderWay = bEffective;
++        float fPlayback = pAnim->m_fPlaybackSpeedScale > 0.01f ? pAnim->m_fPlaybackSpeedScale : 1.0f;
++        nlVector3 v3Body = v3Opponent;
++        fFrameNow -= GetPilotHitAhead(pOpponent, fPlayback, &v3Body);
++        float fFrames = GetHitEffectiveLastFrame(pOpponent->GetTweaks()) - fFrameNow;
++        float fRest = fFrames / (30.0f * fPlayback);
++        fRest = fRest < 0.3f ? fRest : 0.3f;
++        float fFaceCos;
++        float fFaceSin;
++        nlSinCos(&fFaceSin, &fFaceCos, pOpponent->m_DetChar.m_aActualFacingDirection);
++        float fFirstFrame = GetHitEffectiveFirstFrame(pOpponent->GetTweaks());
++        float fReachNow = GetPilotHitReach(pOpponent, fFrameNow);
++        int nHitTick = 0;
++        for (float fTime = 0.0f; bEffective && fTime <= fRest; fTime += fTick, nHitTick++)
++        {
++            if (pPath != NULL && nHitTick >= pPath->nPoints)
++            {
++                break;
++            }
++            float fFrame = fFrameNow + fTime * 30.0f * fPlayback;
++            if (fFrame < fFirstFrame)
++            {
++                continue;
++            }
++            float fSpotX;
++            float fSpotY;
++            GetCarrierSpotAt(v3Spot, v3Velocity, pPath, nHitTick, fTime, &fSpotX, &fSpotY);
++            float fLunge = GetPilotHitReach(pOpponent, fFrame) - fReachNow;
++            fLunge = fLunge > 0.0f ? fLunge : 0.0f;
++            float fX = fSpotX - (v3Body.x + fLunge * fFaceCos);
++            float fY = fSpotY - (v3Body.y + fLunge * fFaceSin);
++            if (fX * fX + fY * fY <= fContact * fContact)
++            {
++                return fTime;
++            }
++        }
++        *pUnderWay = false;
++    }
++    nlVector3 v3From = v3Opponent;
++    if (pOpponent->IsSlideAttacking())
++    {
++        GetPilotSlideEnd(pOpponent, &v3From);
++        fDeltaX = v3From.x - v3Spot.x;
++        fDeltaY = v3From.y - v3Spot.y;
++        fDistance = nlSqrt(fDeltaX * fDeltaX + fDeltaY * fDeltaY, true);
++    }
++    PlayerTweaks* pTweaks = pOpponent->GetTweaks();
++    float fCanAct = GetOpponentFreeTime(pOpponent);
++    float fReacted = fReact > fCanAct ? fReact : fCanAct;
++    float fPressed = fPress > fCanAct ? fPress : fCanAct;
++    float fLookUntil = pPath != NULL ? (float)(pPath->nPoints - 1) * fTick : sPressureHorizon;
++    fLookUntil = fLookUntil < sPressureHorizon ? fLookUntil : sPressureHorizon;
++    fLookUntil = fLookUntil < fUntil ? fLookUntil : fUntil;
++    const nlVector3& v3Motion = pOpponent->m_DetChar.m_v3Velocity;
++    bool bOn = fCanAct <= 0.0f;
++    float fSpeed = bOn ? nlSqrt(v3Motion.x * v3Motion.x + v3Motion.y * v3Motion.y, true) : 0.0f;
++    nlVector3 v3React = v3From;
++    if (bOn)
++    {
++        v3React.x += fReacted * v3Motion.x;
++        v3React.y += fReacted * v3Motion.y;
++        cField::FixOutOfBoundsPosition(v3React, GetCarrierWidth(pOpponent), false);
++    }
++    float fSlideFull = GetSlideTime(pTweaks) + GetSlideDecelTime(pTweaks) - fTick;
++    float fSlideSpeed = pOpponent->GetSlideAttackSpeed(0);
++    float fChase = GetCarrierChaseSpeed(pOpponent);
++    float fSlideWorth = GetSlideTime(pTweaks);
++    if (fSlideSpeed > fChase && fSlideSpeed > 1.0f)
++    {
++        fSlideWorth += GetSlideDecelTime(pTweaks) * (fSlideSpeed - fChase) / (fSlideSpeed - 1.0f);
++    }
++    fSlideWorth = fSlideWorth < fSlideFull ? fSlideWorth : fSlideFull;
++    float fHitRate = GetPilotHitFrameRate();
++    float fHitStart = GetHitEffectiveFirstFrame(pTweaks) / fHitRate;
++    float fHitEnd = GetHitEffectiveLastFrame(pTweaks) / fHitRate;
++    float fHitReach = bHit ? GetPilotHitReachMax(pOpponent) : 0.0f;
++    float fStartSpeed = fSpeed < fChase ? fSpeed : fChase;
++    float fAccel = GetRunAccel(pTweaks);
++    float fAccelTime = fAccel > 0.01f ? (fChase - fStartSpeed) / fAccel : 0.0f;
++    CarrierSlide slide;
++    GetCarrierSlide(pOpponent, &slide);
++    float fFastest = fChase > slide.fSpeed ? fChase : slide.fSpeed;
++    fFastest = fFastest > slide.fEndSpeed ? fFastest : slide.fEndSpeed;
++    fFastest = fFastest > 0.001f ? fFastest : 0.001f;
++    float fSpotSpeed = pPath != NULL ? pPath->fMaxSpeed
++                                     : nlSqrt(v3Velocity.x * v3Velocity.x + v3Velocity.y * v3Velocity.y, true);
++    float fReactX = v3React.x - v3Spot.x;
++    float fReactY = v3React.y - v3Spot.y;
++    float fGap = fDistance - fSlideContact - sHitBoundSlack;
++    float fGapReact = nlSqrt(fReactX * fReactX + fReactY * fReactY, true) - fSlideContact - fHitReach - sHitBoundSlack;
++    float fEarliest = 0.0f;
++    if (fGap > 0.0f)
++    {
++        bool bPressFirst = fPressed < fReacted;
++        float fOn = fSpotSpeed + fSpeed > 0.001f ? fGap / (fSpotSpeed + fSpeed) : 99.0f;
++        float fNow = bPressFirst ? (fGap - fHitReach + fFastest * fPressed) / (fSpotSpeed + fFastest) : 99.0f;
++        float fAfter = (fGapReact + fFastest * fReacted) / (fSpotSpeed + fFastest);
++        fAfter = fAfter > fReacted ? fAfter : fReacted;
++        fEarliest = fOn <= fReacted ? fOn : 99.0f;
++        fEarliest = fNow < fEarliest ? fNow : fEarliest;
++        fEarliest = fAfter < fEarliest ? fAfter : fEarliest;
++        fEarliest = fEarliest > 0.0f ? fEarliest : 0.0f;
++    }
++    if (fEarliest > fLookUntil + fTick)
++    {
++        return 99.0f;
++    }
++    float fTurnLoss = 0.0f;
++    bool bTurnJudged = false;
++    int nFirst = (int)(fEarliest / fTick) - 1;
++    nFirst = nFirst > 0 ? nFirst : 0;
++    int nReacted = (int)(fReacted / fTick);
++    while (nReacted > 0 && (float)(nReacted - 1) * fTick >= fReacted)
++    {
++        nReacted--;
++    }
++    while ((float)nReacted * fTick < fReacted)
++    {
++        nReacted++;
++    }
++    nReacted = nReacted > nFirst ? nReacted : nFirst;
++    PilotHitBound bound;
++    bound.v3From = v3From;
++    bound.v3React = v3React;
++    nlVec3Set(bound.v3Motion, bOn ? v3Motion.x : 0.0f, bOn ? v3Motion.y : 0.0f, 0.0f);
++    bound.bBody = bOn || eReach == OPPONENT_REACH_BALL;
++    bound.fContact = fContact;
++    bound.fNowUntil = -1.0f;
++    bound.fNowReach = 0.0f;
++    if (fPressed < fReacted && eReach != OPPONENT_REACH_AIR_BALL)
++    {
++        float fSlideMost = GetCarrierSlideLength(slide);
++        bound.fNowUntil = fPressed + fSlideFull + 2.0f * fTick;
++        bound.fNowReach = fSlideContact + (fSlideMost > fHitReach ? fSlideMost : fHitReach);
++    }
++    bound.fReacted = fReacted;
++    bound.fReach = fSlideContact + fHitReach;
++    bound.fFastest = fFastest;
++    bound.fSpotSpeed = fSpotSpeed;
++    bound.fSpeed = fSpeed;
++    for (int nTick = nFirst; (float)nTick * fTick <= fLookUntil + 0.001f; nTick++)
++    {
++        if (pPath != NULL && nTick >= pPath->nPoints)
++        {
++            break;
++        }
++        (*pSteps)++;
++        float fTime = (float)nTick * fTick;
++        float fSpotX;
++        float fSpotY;
++        GetCarrierSpotAt(v3Spot, v3Velocity, pPath, nTick, fTime, &fSpotX, &fSpotY);
++        int nSkip = GetPilotHitSkip(bound, fTime, fSpotX, fSpotY, fTick);
++        if (nSkip > 0)
++        {
++            nTick += nSkip - 1;
++            continue;
++        }
++        if (fPressed < fReacted && fTime >= fPressed && fTime <= fPressed + fSlideFull + fTick
++            && eReach != OPPONENT_REACH_AIR_BALL)
++        {
++            float fSince = fTime - fPressed;
++            float fX = fSpotX - v3From.x;
++            float fY = fSpotY - v3From.y;
++            float fApart = nlSqrt(fX * fX + fY * fY, true);
++            float fSlide = GetCarrierSlideDistance(slide, fSince < fSlideFull ? fSince : fSlideFull);
++            float fHit = bHit && fSince >= fHitStart
++                ? (fSince <= fHitEnd ? GetPilotHitReach(pOpponent, fSince * fHitRate) : fHitReach)
++                : -1.0f;
++            if ((fSlide >= 0.0f && fApart - fSlideContact <= fSlide) || (fHit >= 0.0f && fApart - fContact <= fHit))
++            {
++                return fTime;
++            }
++        }
++        if (fTime < fReacted)
++        {
++            if (bOn || eReach == OPPONENT_REACH_BALL)
++            {
++                float fX = fSpotX - v3From.x - (bOn ? fTime * v3Motion.x : 0.0f);
++                float fY = fSpotY - v3From.y - (bOn ? fTime * v3Motion.y : 0.0f);
++                if (fX * fX + fY * fY <= fContact * fContact)
++                {
++                    return fTime;
++                }
++            }
++            continue;
++        }
++        float fX = fSpotX - v3React.x;
++        float fY = fSpotY - v3React.y;
++        float fApart = nlSqrt(fX * fX + fY * fY, true);
++        if (!bTurnJudged)
++        {
++            bTurnJudged = true;
++            float fTurnX;
++            float fTurnY;
++            GetCarrierSpotAt(v3Spot, v3Velocity, pPath, nReacted, (float)nReacted * fTick, &fTurnX, &fTurnY);
++            fTurnX -= v3React.x;
++            fTurnY -= v3React.y;
++            if (fSpeed > 1.0f && nlSqrt(fTurnX * fTurnX + fTurnY * fTurnY, true) > 0.01f)
++            {
++                s16 nTurn = (s16)(unsigned short)(nlATan2Angle(fTurnY, fTurnX) - nlATan2Angle(v3Motion.y, v3Motion.x));
++                fTurnLoss = GetOpponentTurnLoss(pOpponent, nTurn < 0 ? -(int)nTurn : (int)nTurn);
++            }
++        }
++        float fFree = fTime - fReacted;
++        if (eReach == OPPONENT_REACH_AIR_BALL)
++        {
++            if (fApart - fContact
++                <= GetOpponentRunDistance(fFree - fTurnLoss, fStartSpeed, fChase, fAccel, fAccelTime))
++            {
++                return fTime;
++            }
++            continue;
++        }
++        float fSlideReach = 0.0f;
++        for (int nSplit = 0; nSplit < 2; nSplit++)
++        {
++            float fLimit = nSplit == 0 ? fSlideWorth : fSlideFull;
++            float fSlide = fFree < fLimit ? fFree : fLimit;
++            float fSlideDistance = GetCarrierSlideDistance(slide, fSlide);
++            float fRunSlide = GetOpponentRunDistance(fFree - fSlide - fTurnLoss, fStartSpeed, fChase, fAccel, fAccelTime)
++                + (fSlideDistance > 0.0f ? fSlideDistance : 0.0f);
++            fSlideReach = fRunSlide > fSlideReach ? fRunSlide : fSlideReach;
++        }
++        float fReach = 0.0f;
++        if (bHit && fFree >= fHitStart)
++        {
++            fReach = fFree <= fHitEnd ? GetPilotHitReach(pOpponent, fFree * fHitRate) : fHitReach;
++            if (fFree >= fHitEnd)
++            {
++                float fRunHit = GetOpponentRunDistance(fFree - fHitEnd - fTurnLoss, fStartSpeed, fChase, fAccel,
++                                    fAccelTime)
++                    + fHitReach;
++                fReach = fRunHit > fReach ? fRunHit : fReach;
++            }
++        }
++        if (fApart - fContact <= fReach || fApart - fSlideContact <= fSlideReach)
++        {
++            return fTime;
++        }
++    }
++    return 99.0f;
++}
+ 
++// The earliest time an opponent or an item could hit a spot (large: none);
++// *pHit holds who or what, and every arrival for the chance.
++static float ComputeCarrierEarliestHit(cFielder* pFielder, const nlVector3& v3Spot, const nlVector3& v3Velocity,
++    bool bItems, cFielder* const* apIgnore, int nIgnore, CarrierHit* pHit, char* szWhat, int nWhatSize,
++    float fItemsFrom, float fReactFrom, float fChanceBy);
+ 
++// The earliest hits cached per epoch by all their inputs.
++struct PilotHitEntry
++{
++    int nEpoch;
++    cFielder* pFielder;
++    nlVector3 v3Spot;
++    nlVector3 v3Velocity;
++    bool bItems;
++    float fItemsFrom;
++    float fReactFrom;
++    float fChanceBy;
++    float fFirst;
++    CarrierHit hit;
++    bool bWhat;
++    char szWhat[160];
++};
++static PilotHitEntry sPilotHits[16];
++static int snPilotHitNext;
+ 
++static bool IsPilotHitEntry(const PilotHitEntry& entry, cFielder* pFielder, const nlVector3& v3Spot,
++    const nlVector3& v3Velocity, bool bItems, float fItemsFrom, float fReactFrom, float fChanceBy)
++{
++    return IsPilotEpoch(entry.nEpoch) && entry.pFielder == pFielder && entry.v3Spot.x == v3Spot.x
++        && entry.v3Spot.y == v3Spot.y && entry.v3Spot.z == v3Spot.z && entry.v3Velocity.x == v3Velocity.x
++        && entry.v3Velocity.y == v3Velocity.y && entry.v3Velocity.z == v3Velocity.z && entry.bItems == bItems
++        && entry.fItemsFrom == fItemsFrom && entry.fReactFrom == fReactFrom && entry.fChanceBy >= fChanceBy;
++}
+ 
++static float GetCarrierEarliestHit(cFielder* pFielder, const nlVector3& v3Spot, const nlVector3& v3Velocity,
++    bool bItems, cFielder* const* apIgnore, int nIgnore, CarrierHit* pHit, char* szWhat, int nWhatSize,
++    float fItemsFrom, float fReactFrom, float fChanceBy)
++{
++    if (nIgnore > 0)
++    {
++        return ComputeCarrierEarliestHit(pFielder, v3Spot, v3Velocity, bItems, apIgnore, nIgnore, pHit, szWhat,
++            nWhatSize, fItemsFrom, fReactFrom, fChanceBy);
++    }
++    for (int i = 0; i < 16; i++)
++    {
++        const PilotHitEntry& entry = sPilotHits[i];
++        if (IsPilotHitEntry(entry, pFielder, v3Spot, v3Velocity, bItems, fItemsFrom, fReactFrom, fChanceBy)
++            && (szWhat == NULL || entry.bWhat))
++        {
++            *pHit = entry.hit;
++            if (szWhat != NULL)
++            {
++                snprintf(szWhat, nWhatSize, "%s", entry.szWhat);
++            }
++            return entry.fFirst;
++        }
++    }
++    PilotHitEntry& entry = sPilotHits[snPilotHitNext];
++    snPilotHitNext = (snPilotHitNext + 1) % 16;
++    entry.bWhat = szWhat != NULL;
++    entry.szWhat[0] = '\0';
++    entry.fFirst = ComputeCarrierEarliestHit(pFielder, v3Spot, v3Velocity, bItems, NULL, 0, &entry.hit,
++        entry.bWhat ? entry.szWhat : NULL, sizeof(entry.szWhat), fItemsFrom, fReactFrom, fChanceBy);
++    entry.nEpoch = snPilotEpoch;
++    entry.pFielder = pFielder;
++    entry.v3Spot = v3Spot;
++    entry.v3Velocity = v3Velocity;
++    entry.bItems = bItems;
++    entry.fItemsFrom = fItemsFrom;
++    entry.fReactFrom = fReactFrom;
++    entry.fChanceBy = fChanceBy;
++    *pHit = entry.hit;
++    if (szWhat != NULL)
++    {
++        snprintf(szWhat, nWhatSize, "%s", entry.szWhat);
++    }
++    return entry.fFirst;
++}
++static float ComputeCarrierEarliestHit(cFielder* pFielder, const nlVector3& v3Spot, const nlVector3& v3Velocity,
++    bool bItems, cFielder* const* apIgnore, int nIgnore, CarrierHit* pHit, char* szWhat, int nWhatSize,
++    float fItemsFrom, float fReactFrom, float fChanceBy)
++{
++    float fFirst = 99.0f;
++    pHit->pOpponent = NULL;
++    pHit->pItem = NULL;
++    pHit->bUnderWay = false;
++    pHit->nArrivals = 0;
++    pHit->fItem = 99.0f;
++    if (szWhat != NULL)
++    {
++        snprintf(szWhat, nWhatSize, "none within %.1f s", sPressureHorizon);
++    }
++    cTeam* pOtherTeam = pFielder->m_pTeam->GetOtherTeam();
++    for (int i = 0; i < 4; i++)
++    {
++        cFielder* pOpponent = pOtherTeam->GetFielder(i);
++        bool bIgnored = false;
++        for (int j = 0; j < nIgnore; j++)
++        {
++            bIgnored = bIgnored || apIgnore[j] == pOpponent;
++        }
++        if (bIgnored || pOpponent == NULL || !pOpponent->mbTangible)
++        {
++            continue;
++        }
++        OpponentArrival& arrival = pHit->aArrivals[pHit->nArrivals++];
++        arrival = GetOpponentArrival(GetCarrierWidth(pFielder), pOpponent, v3Spot, v3Velocity, OPPONENT_REACH_FIELDER,
++            fChanceBy, fReactFrom);
++        float fTime = arrival.fFast;
++        bool bUnderWay = arrival.bUnderWay;
++        if (fTime < fFirst)
++        {
++            fFirst = fTime;
++            pHit->pOpponent = pOpponent;
++            pHit->bUnderWay = bUnderWay;
++            if (szWhat != NULL)
++            {
++                snprintf(szWhat, nWhatSize, "%.2f s (%s %s, %s)", fTime, GetCarrierLabel(pOpponent),
++                    !bUnderWay                     ? "could come and tackle"
++                        : pOpponent->IsSlideAttacking() ? "slides at it"
++                                                        : "hits at it",
++                    GetOpponentReaction(pOpponent, v3Spot).szWho);
++            }
++        }
++    }
++    for (int i = 0; bItems && i < 25; i++)
++    {
++        CarrierItem item;
++        if (!GetCarrierItem(pFielder, i, &item))
++        {
++            continue;
++        }
++        float fTime = GetSpotItemContact(pFielder, item, v3Spot, v3Velocity, fItemsFrom);
++        pHit->fItem = fTime < pHit->fItem ? fTime : pHit->fItem;
++        if (fTime < fFirst)
++        {
++            fFirst = fTime;
++            pHit->pOpponent = NULL;
++            pHit->pItem = item.pItem;
++            pHit->bUnderWay = false;
++            if (szWhat != NULL)
++            {
++                snprintf(szWhat, nWhatSize, "%.2f s (a %s)", fTime, GetCarrierItemName(item.pItem));
++            }
++        }
++    }
++    return fFirst;
++}
+ 
+ // Straight toward the opponents' goal line.
+ static unsigned short GetCarrierGoalLine(cFielder* pFielder)
+@@ -232,6 +1617,92 @@ struct PilotEndRun
+     cFielder* pHit;
+     const PowerupBase* pItem;
+ };
++// The least room he needs, rounded.
++static float sDribbleRoomSlack = 0.02f;
++
++// The first hit on a path if an opponent started a tackle now or after
++// running on a little (99: it does not reach the path).
++static float sTackleApproachStep = 0.1f;
++static float sTackleApproachTime = 0.3f;
++
++static float GetOpponentTackleNow(float fSpotWidth, cFielder* pOpponent, const DribblePath& path, float fFrom = 0.0f)
++{
++    float fShell = GetOpponentShellWait(pOpponent);
++    fFrom = fFrom > fShell ? fFrom : fShell;
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    PlayerTweaks* pTweaks = pOpponent->GetTweaks();
++    const nlVector3& v3Opponent = pOpponent->m_DetChar.m_v3Position;
++    const nlVector3& v3Motion = pOpponent->m_DetChar.m_v3Velocity;
++    float fContact = fSpotWidth + GetCarrierWidth(pOpponent) + sDangerContactMargin + sDangerSafetyBuffer;
++    float fSlideContact = (sSlideBallReach > fSpotWidth ? sSlideBallReach : fSpotWidth) + GetCarrierWidth(pOpponent)
++        + sDangerContactMargin + sDangerSafetyBuffer;
++    float fFree = GetOpponentFreeTime(pOpponent);
++    float fStart = fFree + fTick;
++    float fHitRate = GetPilotHitFrameRate();
++    float fHitStart = GetHitEffectiveFirstFrame(pTweaks) / fHitRate;
++    float fHitEnd = GetHitEffectiveLastFrame(pTweaks) / fHitRate;
++    CarrierSlide slide;
++    GetCarrierSlide(pOpponent, &slide);
++    float fSlideMost = fSlideContact + GetCarrierSlideLength(slide);
++    float fHitMost = fContact + GetPilotHitReachMax(pOpponent);
++    float fMost = (fSlideMost > fHitMost ? fSlideMost : fHitMost) + sHitBoundSlack;
++    float fStep = fTick * path.fMaxSpeed;
++    float fBest = 99.0f;
++    int nStarts = (int)((fFrom + sTackleApproachTime) / sTackleApproachStep + 0.5f) + 1;
++    float fLast = (float)(nStarts - 1) * sTackleApproachStep;
++    float fTackle = slide.fSlideTime + slide.fDecelTime > fHitEnd ? slide.fSlideTime + slide.fDecelTime : fHitEnd;
++    float fOwn = fFree <= 0.0f ? fLast * sqrtf(v3Motion.x * v3Motion.x + v3Motion.y * v3Motion.y) : 0.0f;
++    float fFar = fMost + fOwn + path.fMaxSpeed * (fStart + fLast + fTackle + 2.0f * fTick);
++    float fAwayX = path.afX[0] - v3Opponent.x;
++    float fAwayY = path.afY[0] - v3Opponent.y;
++    if (fAwayX * fAwayX + fAwayY * fAwayY > fFar * fFar)
++    {
++        return fBest;
++    }
++    for (int k = 0; k < nStarts; k++)
++    {
++        float fDelay = (float)k * sTackleApproachStep;
++        float fBegin = fStart + fDelay;
++        float fRun = fFree <= 0.0f ? fDelay : 0.0f;
++        float fFromX = v3Opponent.x + fRun * v3Motion.x;
++        float fFromY = v3Opponent.y + fRun * v3Motion.y;
++        int nFirst = (int)((fBegin > fFrom ? fBegin : fFrom) / fTick) - 1;
++        for (int n = nFirst > 0 ? nFirst : 0; n < path.nPoints; n++)
++        {
++            float fNow = (float)n * fTick;
++            if (fNow >= fBest)
++            {
++                break;
++            }
++            float fTime = fNow - fBegin;
++            if (fNow < fFrom || fTime < 0.0f)
++            {
++                continue;
++            }
++            float fX = path.afX[n] - fFromX;
++            float fY = path.afY[n] - fFromY;
++            float fApartSq = fX * fX + fY * fY;
++            if (fApartSq > fMost * fMost)
++            {
++                n += GetPilotGapTicks(sqrtf(fApartSq) - fMost, fStep) - 1;
++                continue;
++            }
++            float fSlide = GetCarrierSlideDistance(slide, fTime);
++            if (fSlide < 0.0f && fTime > fHitEnd)
++            {
++                break;
++            }
++            float fHit = fTime >= fHitStart && fTime <= fHitEnd ? GetPilotHitReach(pOpponent, fTime * fHitRate) : -1.0f;
++            float fApart = nlSqrt(fApartSq, true);
++            if ((fHit >= 0.0f && fApart - fContact <= fHit) || (fSlide >= 0.0f && fApart - fSlideContact <= fSlide))
++            {
++                fBest = fNow;
++                break;
++            }
++        }
++    }
++    return fBest;
++}
+ 
+ static void DescribePilotTrickPull(cFielder* pFielder, const nlVector3& v3Spot, float fArrive, unsigned short aFacing,
+     char* szText, int nSize);
+@@ -242,6 +1713,120 @@ static float GetCarrierGoalieDistance(cFielder* pFielder)
+         pFielder->m_pTeam->GetOtherTeam()->GetGoalie()->m_DetChar.m_v3Position);
+ }
+ 
++// The first item that would touch the carrier, and the way out of its path.
++struct CarrierItemThreat
++{
++    const PowerupBase* pItem;
++    bool bHoming;
++    float fContact;
++    unsigned short aEscape;
++    char szWhat[128];
++};
++
++static bool GetCarrierItemThreat(cFielder* pFielder, CarrierItemThreat* pThreat)
++{
++    pThreat->pItem = NULL;
++    pThreat->bHoming = false;
++    pThreat->fContact = 99.0f;
++    pThreat->aEscape = pFielder->m_DetChar.m_aActualFacingDirection;
++    pThreat->szWhat[0] = '\0';
++    CarrierItem first;
++    for (int i = 0; i < 25; i++)
++    {
++        CarrierItem item;
++        if (!GetCarrierItem(pFielder, i, &item))
++        {
++            continue;
++        }
++        float fTime = GetCarrierItemContact(pFielder, item);
++        if (fTime < pThreat->fContact)
++        {
++            pThreat->fContact = fTime;
++            first = item;
++        }
++    }
++    if (pThreat->fContact >= 99.0f)
++    {
++        return false;
++    }
++    const PowerupBase* pItem = first.pItem;
++    pThreat->pItem = pItem;
++    pThreat->bHoming = first.bHoming;
++    char szWhat[48];
++    if (pItem->m_eType == POWER_UP_BOBOMB)
++    {
++        snprintf(szWhat, sizeof(szWhat), " (blast %.1f, lands in %.2f s)", first.fReach, first.fFrom);
++    }
++    else
++    {
++        snprintf(szWhat, sizeof(szWhat), "%s", first.bHoming ? " homing on him" : "");
++    }
++    snprintf(pThreat->szWhat, sizeof(pThreat->szWhat), "a %s at (%.1f, %.1f)%s, contact in %.2f s",
++        GetCarrierItemName(pItem), pItem->m_v3Position.x, pItem->m_v3Position.y, szWhat, pThreat->fContact);
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    bool bStill = pItem->m_eType == POWER_UP_BANANA || pItem->m_eType == POWER_UP_BOBOMB;
++    float fRelX = (bStill ? 0.0f : pItem->m_v3Velocity.x) - pFielder->m_DetChar.m_v3Velocity.x;
++    float fRelY = (bStill ? 0.0f : pItem->m_v3Velocity.y) - pFielder->m_DetChar.m_v3Velocity.y;
++    float fAwayX = v3Position.x - pItem->m_v3Position.x;
++    float fAwayY = v3Position.y - pItem->m_v3Position.y;
++    if (pItem->m_eType == POWER_UP_BOBOMB || fRelX * fRelX + fRelY * fRelY < 0.01f)
++    {
++        pThreat->aEscape = nlATan2Angle(fAwayY, fAwayX);
++    }
++    else
++    {
++        float fSide = fRelX * fAwayY - fRelY * fAwayX >= 0.0f ? 1.0f : -1.0f;
++        pThreat->aEscape = nlATan2Angle(fSide * fRelX, -fSide * fRelY);
++    }
++    return true;
++}
++
++// Boo's deke landing: inside the lines, not through the goalie and not too
++// close to him.
++
++// The distance from a point to a segment, in 2D.
++static float GetCarrierSegmentDistance(const nlVector3& v3Point, const nlVector3& v3From, const nlVector3& v3To)
++{
++    float fDX = v3To.x - v3From.x;
++    float fDY = v3To.y - v3From.y;
++    float fLength = fDX * fDX + fDY * fDY;
++    float fShare = fLength > 0.0001f ? ((v3Point.x - v3From.x) * fDX + (v3Point.y - v3From.y) * fDY) / fLength : 0.0f;
++    fShare = fShare < 0.0f ? 0.0f : (fShare > 1.0f ? 1.0f : fShare);
++    float fX = v3From.x + fShare * fDX - v3Point.x;
++    float fY = v3From.y + fShare * fDY - v3Point.y;
++    return nlSqrt(fX * fX + fY * fY, true);
++}
++
++// When a tackle reaches the carrier as he sees it: up to a tick per level late
++// below level 5.
++static float SeeDanger(cFielder* pFielder, PilotReaction* pReaction, cFielder* pThreat, bool bAttack, float fDanger,
++    float* pLate)
++{
++    *pLate = 0.0f;
++    if (pReaction == NULL || pThreat == NULL || fDanger >= 99.0f)
++    {
++        return fDanger;
++    }
++    cTeam* pOtherTeam = pFielder->m_pTeam->GetOtherTeam();
++    for (int i = 0; i < 4; i++)
++    {
++        if (pOtherTeam->GetFielder(i) != pThreat)
++        {
++            continue;
++        }
++        signed char nKind = bAttack ? 1 : 0;
++        if (pReaction->anLateKind[i] != nKind)
++        {
++            int nBelow = GetNightmareLevelsBelowTop(pFielder->m_pTeam);
++            pReaction->anLateKind[i] = nKind;
++            pReaction->afLate[i] = nBelow > 0 ? nlRandomf(sDangerLatePerLevel * (float)nBelow) : 0.0f;
++        }
++        *pLate = pReaction->afLate[i];
++        break;
++    }
++    return fDanger + *pLate;
++}
++
+ static float GetCarrierGoalDistance(cFielder* pFielder)
+ {
+     return GetCarrierDistance(pFielder->m_DetChar.m_v3Position, pFielder->m_pTeam->GetOtherNet()->m_v3NetLocation);
+@@ -691,6 +2276,33 @@ static float EvChance(const OpponentArrival& arrival, float fBy)
+     return (arrival.fReaction > 0.0f ? 1.0f - sEvQuickestShare : 1.0f) * EvArrivalChance(fBy, arrival.fFast, fSlow);
+ }
+ 
++float GetPilotAirBallChance(cFielder* pFielder, const nlVector3& v3Point, float fReach, float fReactFrom, float fBy,
++    cFielder** ppWho, float* pThere)
++{
++    *ppWho = NULL;
++    *pThere = 99.0f;
++    float fLeast = 1.0f;
++    cTeam* pOtherTeam = pFielder->m_pTeam->GetOtherTeam();
++    for (int i = 0; i < 4; i++)
++    {
++        cFielder* pOpponent = pOtherTeam->GetFielder(i);
++        if (pOpponent == NULL || !pOpponent->mbTangible)
++        {
++            continue;
++        }
++        OpponentArrival arrival = GetOpponentArrival(fReach - GetCarrierWidth(pOpponent), pOpponent, v3Point, v3Zero,
++            OPPONENT_REACH_AIR_BALL, fBy, fReactFrom, NULL, fBy);
++        float fChance = EvChance(arrival, fBy);
++        if (fChance < fLeast)
++        {
++            fLeast = fChance;
++            *ppWho = pOpponent;
++            *pThere = arrival.fFast;
++        }
++    }
++    return fLeast;
++}
++
+ // An item misses him for sure this long after he is done, else it hits.
+ static float sEvItemFree = 0.1f;
+ 

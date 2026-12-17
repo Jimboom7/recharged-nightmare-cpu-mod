@@ -1,0 +1,1095 @@
+Subject: Nightmare CPU: Serve it Up
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+The trick Serve it Up (1009): a fast character in front of the opponents'
+end wall chips against the wall beside the goal, follows the bounce and
+shoots at the far post; its evaluator and state.
+
+diff --git a/include/Game/AI/DesireSelfPass.h b/include/Game/AI/DesireSelfPass.h
+index ee5b7c0aeed0..8cf3fa920947 100644
+--- a/include/Game/AI/DesireSelfPass.h
++++ b/include/Game/AI/DesireSelfPass.h
+@@ -72,8 +72,79 @@ private:
+     bool mbPassAsked;
+ };
+ 
++// Nightmare CPU: Serve it Up. A fast character in front of the opponents' end
++// wall chips the ball against the wall beside the goal so that it bounces
++// back to a spot in front of it, waits there and shoots it at the far post.
++// Implemented in DesireShoot.cpp.
++enum eServeItUpState
++{
++    SERVE_IT_UP_AIM = 0,
++    SERVE_IT_UP_CHIP = 1,
++    SERVE_IT_UP_FOLLOW = 2,
++};
++
++class PilotServeItUp : public PilotState
++{
++public:
++    PilotServeItUp();
++    virtual ~PilotServeItUp();
++
++    virtual const char* GetName() const;
++    virtual bool Enter(cFielder* pFielder, const PilotNext& next);
++    virtual bool Update(cFielder* pFielder, float fDeltaT, PilotNext* pNext);
++    virtual void Reset();
++    virtual bool HoldsLooseBall(cFielder* pFielder) const;
++    virtual bool IsChoosing() const;
++
++    // Whether the fielder may try Serve it Up now; *ppWhyNot: why not.
++    static bool IsReady(cFielder* pFielder, const char** ppWhyNot);
++    // In its start zone: whether it fits, the spot's time to spare, the run's
++    // and the spot; false elsewhere.
++    static bool Judge(cFielder* pFielder, float* pSpotFree, float* pRun, nlVector3* pSpot, char* szWhy, int nWhySize);
++    // On the aim before the chip: the EV of going on.
++    static void JudgeRun(cFielder* pFielder, float* pEv, char* szWhy, int nWhySize);
++    // How far a spot is from the start on his side (-1: not his).
++    static float GetStartAway(cFielder* pFielder, const nlVector3& v3Spot);
++    // The estimate of its EV.
++    static float GetStartEstimate(cFielder* pFielder, float* pAge);
++    // Its EV at a spot in its start zone reached later (-1: not there or too late).
++    static float GetZoneValue(cFielder* pFielder, const nlVector3& v3Spot, float fArrive, unsigned short aFacing);
++
++private:
++    eServeItUpState meSubState;
++    // The spot's side (-1 or 1), the spot and the wall's point.
++    int mnSide;
++    nlVector3 mv3Spot;
++    nlVector3 mv3Wall;
++    unsigned short maChip;
++    int mnStateFrame;
++    int mnMaxAimTicks;
++    // The start's EV and the time until the chip.
++    float mfStartEv;
++    float mfChipTime;
++    bool mbInFlight;
++    // Whether the ball came back off the wall; its velocity the tick before.
++    bool mbBounced;
++    nlVector3 mv3LastBallVelocity;
++    // When the ball is at the spot after the chip, and its height there.
++    float mfSpotTime;
++    float mfSpotHeight;
++    // The hold in ticks.
++    int mnHoldTicks;
++    // The direction he follows the ball in; the first tick the shot was asked
++    // for (-1: not yet).
++    unsigned short maFollow;
++    int mnShotFirstTick;
++    // Who chipped.
++    cFielder* mpFielder;
++};
++
++// Logs Serve it Up's kick once after the shot started.
++void WatchServeItUpKick(cFielder* pFielder);
++
+ // The evaluators of Self Pass and Serve it Up.
+ PilotEvaluator* GetPilotSelfPassEvaluator();
++PilotEvaluator* GetPilotServeItUpEvaluator();
+ #endif // MSCHARGED_TWEAKS
+ 
+ #endif // GAME_AI_DESIRE_SELF_PASS_H
+diff --git a/include/Game/AI/Pilot.h b/include/Game/AI/Pilot.h
+index 9bf47296e8c9..3579d01bf194 100644
+--- a/include/Game/AI/Pilot.h
++++ b/include/Game/AI/Pilot.h
+@@ -132,6 +132,8 @@ bool TakePilotShotAim(cFielder* pFielder, float* pAim);
+ bool ChoosePilotBooDeke(cFielder* pFielder, unsigned short aOriginal, unsigned short* pDirection);
+ // Each side's Self Pass state.
+ PilotState* GetPilotTrick(int nSide);
++// Each side's Serve it Up state.
++PilotState* GetPilotServeItUp(int nSide);
+ // Whether a player is knocked down or cannot act.
+ bool IsPilotKnockedDown(cFielder* pFielder);
+ // The chance that nothing hits him standing on a spot until fBy.
+diff --git a/src/Game/AI/DesireShoot.cpp b/src/Game/AI/DesireShoot.cpp
+index 9e1b829935a3..1082b55876b9 100644
+--- a/src/Game/AI/DesireShoot.cpp
++++ b/src/Game/AI/DesireShoot.cpp
+@@ -1327,6 +1327,11 @@ float PilotTrick::GetSpotValue(cFielder* pFielder, const nlVector3& v3Spot)
+     return GetSelfPassSpotValue(pFielder, v3Straight);
+ }
+ 
++float PilotServeItUp::GetStartEstimate(cFielder* pFielder, float* pAge)
++{
++    return GetTrickEstimateValue(pFielder, 1, sEvTrickValue, pAge);
++}
++
+ static float GetSelfPassValue(cFielder* pFielder, bool bAnywhere)
+ {
+     return bAnywhere ? sEvTrickValue * EvBallcharge(GetBallChargeAfterShot(pFielder) + sSelfPassChipCharge)
+@@ -1575,11 +1580,974 @@ PilotEvaluator* GetPilotSelfPassEvaluator()
+     return &sPilotSelfPassEvaluator;
+ }
+ 
++// Serve it Up: a chip off the end wall beside the goal to a spot in front of
++// it, then a volley. Where he starts and where the spot is:
++static float sServeItUpStartWall = 2.2f;
++static float sServeItUpStartTolerance = 0.75f;
++static float sServeItUpSpotWall = 2.0f;
++static float sServeItUpSpotBox = 0.5f;
++// The start's outer edge, and how far beyond the spot the wall's point may lie.
++static float sServeItUpStartBox = 1.0f;
++static float sServeItUpWallOut = 3.0f;
++static float sServeItUpStartYTolerance = 0.5f;
++static float sServeItUpBounceNormal = 0.32f;
++static float sServeItUpBounceAlong = 0.90f;
++static float sServeItUpPostMargin = 0.5f;
++static float sServeItUpCornerMargin = 0.3f;
++// The chip's hold in ticks: the one whose ball passes the spot nearest this height.
++static int sServeItUpMinHoldTicks = 16;
++static int sServeItUpMaxHoldTicks = 18;
++static float sServeItUpSpotHeight = 2.75f;
++static float sServeItUpHeightTolerance = 0.3f;
++static float sServeItUpBallRadius = 0.18f;
++static float sServeItUpMaxFlight = 2.5f;
++// A tackle this late at the spot no longer stops the shot.
++static float sServeItUpStartLateMargin = 0.1f;
++// The start zone's depth; a spot reached later is judged only within this time.
++static float sServeItUpStartFar = 4.0f;
++static float sServeItUpCornerScale = 3.0f;
++static float sServeItUpZoneJudgeTime = 0.3f;
++static float sfServeItUpFlight[2] = { 0.64f, 0.64f };
++// The aim's longest time and tolerance, and the latest shot after the chip.
++static int sServeItUpMaxAimTicks = 10;
++static unsigned short sServeItUpAimTolerance = 0x02D8; // 4 degrees
++static float sServeItUpMaxFollowTime = 2.0f;
++// After the chip he waits near the spot, follows the ball's line to the wall
++// and asks for the shot every tick from the bounce.
++static float sServeItUpWaitRadius = 0.3f;
++static float sServeItUpWaitOut = 0.5f;
++static float sServeItUpFollowWallShift = 1.0f;
++static float sServeItUpFollowWallNear = 1.0f;
++static int sServeItUpTraceStep = 4;
++static char sszServeItUpFollow[2][600];
++// Traces the kick after the shot's start.
++struct ServeItUpKick
++{
++    cFielder* pFielder;
++    int nChipFrame;
++    int nShotFrame;
++    int nFirstFrame;
++    bool bStarted;
++};
++static ServeItUpKick sServeItUpKick[2];
++static float sServeItUpKickWatchTime = 1.0f;
++
++extern float gRunningPassShortHoldVerticalSpeed;
++extern float g_BallBounceGround;
++extern float gRunningPassLongHoldVerticalSpeed;
++
++// What a Serve it Up judgement found.
++struct ServeItUpPlan
++{
++    int nSide;
++    nlVector3 v3From;
++    nlVector3 v3Wall;
++    nlVector3 v3Spot;
++    unsigned short aChip;
++    float fTurn;
++    // The turn before the chip: its ticks and where it leaves him.
++    int nTurnTicks;
++    nlVector3 v3Turned;
++    // From the release: the wall, the spot, how close and how high; from now: the shot.
++    float fWallTime;
++    float fSpotTime;
++    float fSpotMiss;
++    float fSpotHeight;
++    float fShotTime;
++    // The hold.
++    int nHold;
++    // When the opponents can react, from now.
++    float fReactFrom;
++    // The spot's chance that nobody hits him there before fNeed, and who could.
++    float fChance;
++    float fNeed;
++    char szHit[160];
++    const char* pNotNow;
++    char szNotNow[300];
++};
++
++static float GetServeItUpSign(cFielder* pFielder)
++{
++    return pFielder->m_pTeam->GetOtherNet()->m_v3NetLocation.x > 0.0f ? 1.0f : -1.0f;
++}
++
++static bool IsServeItUpCharacter(cFielder* pFielder)
++{
++    return pFielder->GetTweaks()->fMovementSpeed >= 0.75f;
++}
++
++// The start's largest |y|.
++static float GetServeItUpStartMaxY()
++{
++    float fBack = sServeItUpBounceAlong / sServeItUpBounceNormal * sServeItUpSpotWall;
++    return cField::GetPenaltyBoxY() + sServeItUpStartBox + sServeItUpWallOut * (sServeItUpStartWall + fBack) / fBack;
++}
++
++// Whether he is knocked down or cannot act.
++static bool IsServeItUpShooterDown(cFielder* pFielder)
++{
++    switch (pFielder->m_eActionState)
++    {
++    case ACTION_ELECTROCUTION:
++    case ACTION_FALL:
++    case ACTION_HIT_REACT:
++    case ACTION_BOMB_HIT_REACT:
++    case ACTION_SLIDE_ATTACK_REACT:
++    case ACTION_SUCKED_AWAY:
++    case ACTION_BOMB_REACT:
++    case ACTION_SHELL_REACT:
++    case ACTION_BANANA_REACT:
++    case ACTION_KNOCKDOWN_REACT:
++        return true;
++    default:
++        return pFielder->IsFallenDown() || pFielder->IsFrozenStateActive();
++    }
++}
++
++// The side, the spot, the wall's point and the chip's direction; false when
++// the wall's point is not beside the goal.
++static bool GetServeItUpGeometry(cFielder* pFielder, const nlVector3& v3From, ServeItUpPlan* pPlan)
++{
++    float fSign = GetServeItUpSign(pFielder);
++    float fWallX = fSign * cField::GetGoalLineX(1U);
++    float fSpotY = cField::GetPenaltyBoxY() + sServeItUpSpotBox;
++    pPlan->nSide = v3From.y < 0.0f ? -1 : 1;
++    pPlan->v3From = v3From;
++    nlVec3Set(pPlan->v3Spot, fWallX - fSign * sServeItUpSpotWall, (float)pPlan->nSide * fSpotY, 0.0f);
++    float fToWall = (fWallX - v3From.x) * fSign;
++    fToWall = fToWall > 0.1f ? fToWall : 0.1f;
++    float fRun = fabsf(v3From.y) - fSpotY;
++    float fTan = fRun / (fToWall + sServeItUpBounceAlong / sServeItUpBounceNormal * sServeItUpSpotWall);
++    float fWallY = fabsf(v3From.y) - fToWall * fTan;
++    nlVec3Set(pPlan->v3Wall, fWallX, (float)pPlan->nSide * fWallY, 0.0f);
++    pPlan->aChip = nlATan2Angle(pPlan->v3Wall.y - v3From.y, pPlan->v3Wall.x - v3From.x);
++    float fMinY = 0.5f * cNet::GetNetWidth() + sServeItUpPostMargin;
++    float fMaxY = cField::GetSidelineY(1U) - cField::GetCornerRadius() - sServeItUpCornerMargin;
++    if (fWallY < fMinY || fWallY > fMaxY)
++    {
++        snprintf(pPlan->szNotNow, sizeof(pPlan->szNotNow), "the wall's point (%.1f, %.1f) is not beside the goal (|y| %.1f "
++            "to %.1f)", pPlan->v3Wall.x, pPlan->v3Wall.y, fMinY, fMaxY);
++        pPlan->pNotNow = pPlan->szNotNow;
++        return false;
++    }
++    return true;
++}
++
++// Simulates the chip's flight: when it reaches the wall and the spot, and how
++// close and how high it passes.
++static void SimulateServeItUp(cFielder* pFielder, float fSpeed, int nHold, ServeItUpPlan* pPlan)
++{
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    float fTurbo = GetTurboWBSpeed(pFielder->GetTweaks());
++    fSpeed = fSpeed > fTurbo ? fSpeed : fTurbo;
++    float fBoost = InterpolateRangeClamped(gRunningPassShortHoldSpeedBoost, gRunningPassLongHoldSpeedBoost, 0.2f,
++        gRunningPassMaxHoldDuration, (float)nHold * fTick);
++    pPlan->nHold = nHold;
++    float fBall = fSpeed + fBoost > gRunningPassMinSpeed ? fSpeed + fBoost : gRunningPassMinSpeed;
++    float fCos;
++    float fSin;
++    nlSinCos(&fSin, &fCos, pPlan->aChip);
++    float fRelease = (float)sSelfPassChipReleaseTicks * fTick;
++    nlVector3 v3Ball;
++    nlVec3Set(v3Ball, pPlan->v3From.x + fSpeed * fRelease * fCos, pPlan->v3From.y + fSpeed * fRelease * fSin, 0.4f);
++    nlVector3 v3Velocity;
++    nlVec3Set(v3Velocity, fBall * fCos, fBall * fSin,
++        InterpolateRangeClamped(gRunningPassShortHoldVerticalSpeed, gRunningPassLongHoldVerticalSpeed,
++            gRunningPassShortHoldSpeedBoost, gRunningPassLongHoldSpeedBoost, fBoost));
++    float fAir = g_pBall->m_pPhysicsBall->GetBallAirResistance();
++    float fGravity = g_pBall->m_pPhysicsBall->GetGravity();
++    float fSign = GetServeItUpSign(pFielder);
++    float fWallX = fSign * cField::GetGoalLineX(1U);
++    bool bWall = false;
++    pPlan->fWallTime = 99.0f;
++    pPlan->fSpotTime = 99.0f;
++    pPlan->fSpotMiss = 99.0f;
++    pPlan->fSpotHeight = 0.0f;
++    for (float fTime = fTick; fTime <= sServeItUpMaxFlight; fTime += fTick)
++    {
++        float fDrag = 1.0f - fAir * fTick;
++        v3Velocity.x *= fDrag;
++        v3Velocity.y *= fDrag;
++        v3Velocity.z += fGravity * fTick;
++        v3Ball.x += v3Velocity.x * fTick;
++        v3Ball.y += v3Velocity.y * fTick;
++        v3Ball.z += v3Velocity.z * fTick;
++        if (v3Ball.z < sServeItUpBallRadius && v3Velocity.z < 0.0f)
++        {
++            v3Ball.z = sServeItUpBallRadius;
++            v3Velocity.z = -v3Velocity.z * g_BallBounceGround;
++            v3Velocity.z = v3Velocity.z > 0.5f ? v3Velocity.z : 0.0f;
++        }
++        if (!bWall && (v3Ball.x - fWallX) * fSign > -sServeItUpBallRadius)
++        {
++            bWall = true;
++            pPlan->fWallTime = fRelease + fTime;
++            v3Velocity.x = -v3Velocity.x * sServeItUpBounceNormal;
++            v3Velocity.y *= sServeItUpBounceAlong;
++        }
++        if (bWall)
++        {
++            float fMiss = nlSqrt(nlVec3DistanceSquared2D(v3Ball, pPlan->v3Spot), true);
++            if (fMiss < pPlan->fSpotMiss)
++            {
++                pPlan->fSpotMiss = fMiss;
++                pPlan->fSpotTime = fRelease + fTime;
++                pPlan->fSpotHeight = v3Ball.z;
++            }
++            else if (fMiss > pPlan->fSpotMiss + 0.5f)
++            {
++                break;
++            }
++        }
++    }
++}
++
++// Picks the hold whose ball passes the spot at the right height; false when none fits.
++static bool ChooseServeItUpHold(cFielder* pFielder, float fSpeed, ServeItUpPlan* pPlan)
++{
++    int nBest = sServeItUpMinHoldTicks;
++    float fBest = 99.0f;
++    for (int nHold = sServeItUpMinHoldTicks; nHold <= sServeItUpMaxHoldTicks; nHold++)
++    {
++        SimulateServeItUp(pFielder, fSpeed, nHold, pPlan);
++        float fOff = fabsf(pPlan->fSpotHeight - sServeItUpSpotHeight);
++        if (pPlan->fSpotTime <= sServeItUpMaxFlight && fOff < fBest)
++        {
++            fBest = fOff;
++            nBest = nHold;
++        }
++    }
++    SimulateServeItUp(pFielder, fSpeed, nBest, pPlan);
++    return fBest <= sServeItUpHeightTolerance;
++}
++
++// Judges Serve it Up from a spot reached later: whether it fits and the spot's chance.
++static bool EvaluateServeItUp(cFielder* pFielder, const nlVector3& v3From, unsigned short aFacing, float fSpeed,
++    float fApproach, ServeItUpPlan* pPlan)
++{
++    pPlan->pNotNow = NULL;
++    pPlan->szNotNow[0] = '\0';
++    pPlan->fChance = 1.0f;
++    pPlan->fNeed = 0.0f;
++    pPlan->szHit[0] = '\0';
++    pPlan->fShotTime = 99.0f;
++    pPlan->fReactFrom = 0.0f;
++    if (!GetServeItUpGeometry(pFielder, v3From, pPlan))
++    {
++        return false;
++    }
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    bool bHeight = ChooseServeItUpHold(pFielder, fSpeed, pPlan);
++    pPlan->fTurn = SelfPassDegrees(GetSelfPassAngleDelta(aFacing, pPlan->aChip));
++    float fChip = fApproach + pPlan->fTurn / sSelfPassTurnDegreesPerTick * fTick;
++    pPlan->fShotTime = fChip + pPlan->fSpotTime;
++    pPlan->fReactFrom = fChip;
++    sfServeItUpFlight[pFielder->m_pTeam->m_nSide & 1] = pPlan->fSpotTime;
++    if (pPlan->fSpotTime > sServeItUpMaxFlight)
++    {
++        snprintf(pPlan->szNotNow, sizeof(pPlan->szNotNow), "the bounce does not come back to the spot (%.1f, %.1f)",
++            pPlan->v3Spot.x, pPlan->v3Spot.y);
++        pPlan->pNotNow = pPlan->szNotNow;
++        return false;
++    }
++    if (!bHeight)
++    {
++        snprintf(pPlan->szNotNow, sizeof(pPlan->szNotNow), "no hold of %d to %d ticks passes the spot %.2f to %.2f high "
++            "(the nearest: %d ticks, %.2f)", sServeItUpMinHoldTicks, sServeItUpMaxHoldTicks,
++            sServeItUpSpotHeight - sServeItUpHeightTolerance, sServeItUpSpotHeight + sServeItUpHeightTolerance,
++            pPlan->nHold, pPlan->fSpotHeight);
++        pPlan->pNotNow = pPlan->szNotNow;
++        return false;
++    }
++    pPlan->fNeed = pPlan->fShotTime - sServeItUpStartLateMargin;
++    pPlan->fChance = GetPilotSpotChance(pFielder, pPlan->v3Spot, pPlan->fReactFrom, pPlan->fNeed, pPlan->szHit,
++        sizeof(pPlan->szHit));
++    return true;
++}
++
++static void DescribeServeItUp(const ServeItUpPlan& plan, char* szText, int nSize)
++{
++    snprintf(szText, nSize, "chip toward %.0f (a turn of %.0f, a %d-tick hold) to the wall at (%.1f, %.1f), back to the "
++        "spot (%.1f, %.1f): the wall in %.2f s, the spot in %.2f s (%.1f off, height %.2f), the shot in %.2f s; the "
++        "spot free %.2f (its first hit %s, needs %.2f; reacting from the chip at %.2f s)", SelfPassDegrees(plan.aChip),
++        plan.fTurn, plan.nHold, plan.v3Wall.x, plan.v3Wall.y, plan.v3Spot.x, plan.v3Spot.y, plan.fWallTime,
++        plan.fSpotTime, plan.fSpotMiss, plan.fSpotHeight, plan.fShotTime, plan.fChance,
++        plan.szHit, plan.fNeed, plan.fReactFrom);
++}
++
++// Logs the way after the chip once, with the shot or the end.
++static void LogServeItUpFollow(cFielder* pFielder)
++{
++    char* pFollow = sszServeItUpFollow[pFielder->m_pTeam->m_nSide & 1];
++    if (pFollow[0] != '\0')
++    {
++        CarrierLog("%s: Serve it Up: the follow (tick after the chip, c: to the wall in the running pass, cb: after the "
++            "ball in it, w: timed to the spot, else after the ball; where, speed, facing, r: in reach; the ball): %s", GetCarrierLabel(pFielder), pFollow);
++        pFollow[0] = '\0';
++    }
++}
++
++static PilotServeItUp sPilotServeItUp[2];
++// What the judgement prepared, for the log line.
++static char sszServeItUpStart[2][600];
++
++PilotState* GetPilotServeItUp(int nSide)
++{
++    return &sPilotServeItUp[nSide & 1];
++}
++
++PilotServeItUp::PilotServeItUp()
++    : meSubState(SERVE_IT_UP_AIM)
++    , mnSide(1)
++    , maChip(0)
++    , mnStateFrame(0)
++    , mnMaxAimTicks(0)
++    , mfStartEv(0.0f)
++    , mfChipTime(0.0f)
++    , mbInFlight(false)
++    , mbBounced(false)
++    , mfSpotTime(0.0f)
++    , mfSpotHeight(0.0f)
++    , mnHoldTicks(17)
++    , maFollow(0)
++    , mnShotFirstTick(-1)
++    , mpFielder(NULL)
++{
++    nlVec3Set(mv3Spot, 0.0f, 0.0f, 0.0f);
++    nlVec3Set(mv3Wall, 0.0f, 0.0f, 0.0f);
++    nlVec3Set(mv3LastBallVelocity, 0.0f, 0.0f, 0.0f);
++}
++
++PilotServeItUp::~PilotServeItUp()
++{
++}
++
++const char* PilotServeItUp::GetName() const
++{
++    return "Serve it Up";
++}
++
++void PilotServeItUp::Reset()
++{
++    if (mpFielder != NULL)
++    {
++        LogServeItUpFollow(mpFielder);
++    }
++    mpFielder = NULL;
++    mbInFlight = false;
++}
++
++bool PilotServeItUp::HoldsLooseBall(cFielder* pFielder) const
++{
++    return mbInFlight && (meSubState == SERVE_IT_UP_CHIP || meSubState == SERVE_IT_UP_FOLLOW)
++        && !IsServeItUpShooterDown(pFielder);
++}
++
+ bool IsPilotKnockedDown(cFielder* pFielder)
+ {
+     return IsServeItUpShooterDown(pFielder);
+ }
+ 
++// Its aim before the chip is judged again against the other actions.
++bool PilotServeItUp::IsChoosing() const
++{
++    return meSubState == SERVE_IT_UP_AIM;
++}
++
++bool PilotServeItUp::Enter(cFielder* pFielder, const PilotNext&)
++{
++    mnStateFrame = GetFixedUpdateTask()->GetFrame();
++    mbInFlight = false;
++    mbBounced = false;
++    mnShotFirstTick = -1;
++    if (pFielder->m_pBall == NULL)
++    {
++        return false;
++    }
++    PilotNote(pFielder, "%s", sszServeItUpStart[pFielder->m_pTeam->m_nSide & 1]);
++    return true;
++}
++
++float PilotServeItUp::GetStartAway(cFielder* pFielder, const nlVector3& v3Spot)
++{
++    if (!IsServeItUpCharacter(pFielder))
++    {
++        return -1.0f;
++    }
++    float fSign = GetServeItUpSign(pFielder);
++    float fToWall = (fSign * cField::GetGoalLineX(1U) - v3Spot.x) * fSign;
++    float fAbsY = fabsf(v3Spot.y);
++    float fNear = sServeItUpStartWall - sServeItUpStartTolerance;
++    float fMinY = cField::GetPenaltyBoxY() + sServeItUpSpotBox - sServeItUpStartYTolerance;
++    float fMaxY = GetServeItUpStartMaxY() + sServeItUpStartYTolerance;
++    float fX = fToWall < fNear ? sServeItUpCornerScale * (fNear - fToWall)
++        : fToWall > sServeItUpStartFar ? fToWall - sServeItUpStartFar
++                                       : 0.0f;
++    float fY = fAbsY < fMinY ? fMinY - fAbsY : fAbsY > fMaxY ? sServeItUpCornerScale * (fAbsY - fMaxY) : 0.0f;
++    return nlSqrt(fX * fX + fY * fY, true);
++}
++
++bool PilotServeItUp::IsReady(cFielder* pFielder, const char** ppWhyNot)
++{
++    *ppWhyNot = NULL;
++    if (g_pBall->m_pOwner != pFielder || !IsServeItUpCharacter(pFielder))
++    {
++        *ppWhyNot = g_pBall->m_pOwner != pFielder ? "~not his ball" : "~not his trick";
++        return false;
++    }
++    if (pFielder->m_eActionState != ACTION_RUNNING_WB || !g_pGame->IsGameplayOrOvertime())
++    {
++        *ppWhyNot = "not running with the ball";
++        return false;
++    }
++    if (IsConcurrentStateActive(pFielder->m_pAIContext->mScriptMachine, FIELDER_DESIRE_SUPER_POWER)
++        || IsConcurrentStateActive(pFielder->m_pAIContext->mScriptMachine, FIELDER_DESIRE_MUSHROOM))
++    {
++        *ppWhyNot = "a super power or mushroom";
++        return false;
++    }
++    return true;
++}
++
++// Whether a spot is in the start zone.
++static bool IsServeItUpStart(cFielder* pFielder, const nlVector3& v3Spot)
++{
++    float fSign = GetServeItUpSign(pFielder);
++    float fToWall = (fSign * cField::GetGoalLineX(1U) - v3Spot.x) * fSign;
++    float fAbsY = fabsf(v3Spot.y);
++    return fToWall > sServeItUpStartWall - sServeItUpStartTolerance && fToWall < sServeItUpStartFar
++        && fAbsY >= cField::GetPenaltyBoxY() + sServeItUpSpotBox - sServeItUpStartYTolerance
++        && fAbsY <= GetServeItUpStartMaxY() + sServeItUpStartYTolerance;
++}
++
++// The run before the chip: the turn to the chip's direction, then along its
++// line into the chip band. False when it does not fit or comes too close to
++// the wall or the goalie.
++static float sServeItUpGoalieNear = 3.0f;
++static float sServeItUpAimLead = 0.1f;
++static float sServeItUpAimWallStop = 0.1f;
++
++static bool GetServeItUpRun(cFielder* pFielder, const nlVector3& v3From, unsigned short aFacing, float fSpeed,
++    ServeItUpPlan* pPlan, nlVector3* pChip, float* pChipTime, float* pTurn, float* pRun)
++{
++    if (!GetServeItUpGeometry(pFielder, v3From, pPlan))
++    {
++        return false;
++    }
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    float fSign = GetServeItUpSign(pFielder);
++    float fWallX = fSign * cField::GetGoalLineX(1U);
++    float fRunSpeed = fSpeed > sSelfPassMinRunSpeed ? fSpeed : sSelfPassMinRunSpeed;
++    float fNearWall = sServeItUpStartWall - sServeItUpStartTolerance;
++    const nlVector3& v3Goalie = GetSelfPassGoalie(pFielder);
++    *pTurn = SelfPassDegrees(GetSelfPassAngleDelta(aFacing, pPlan->aChip));
++    int nStep = (int)(sSelfPassTurnDegreesPerTick * (65536.0f / 360.0f));
++    unsigned short aAt = aFacing;
++    nlVector3 v3At = v3From;
++    int nTicks = 0;
++    while (GetSelfPassAngleDelta(aAt, pPlan->aChip) > sServeItUpAimTolerance && nTicks < 40)
++    {
++        int nDelta = (s16)(unsigned short)(pPlan->aChip - aAt);
++        aAt = (unsigned short)(aAt + (nDelta > nStep ? nStep : nDelta < -nStep ? -nStep : nDelta));
++        float fCos;
++        float fSin;
++        nlSinCos(&fSin, &fCos, aAt);
++        nlVec3Set(v3At, v3At.x + fRunSpeed * fTick * fCos, v3At.y + fRunSpeed * fTick * fSin, 0.0f);
++        nTicks++;
++        float fAtWall = (fWallX - v3At.x) * fSign;
++        float fAtGoalie = nlSqrt(nlVec3DistanceSquared2D(v3At, v3Goalie), true);
++        if (fAtWall < fNearWall || fAtGoalie < sServeItUpGoalieNear)
++        {
++            snprintf(pPlan->szNotNow, sizeof(pPlan->szNotNow), "its turn of %.0f degrees takes him to (%.1f, %.1f) at "
++                "tick %d, %s (%.1f, needs %.1f)", *pTurn, v3At.x, v3At.y, nTicks,
++                fAtWall < fNearWall ? "too near the end wall" : "too near the goalie",
++                fAtWall < fNearWall ? fAtWall : fAtGoalie, fAtWall < fNearWall ? fNearWall : sServeItUpGoalieNear);
++            pPlan->pNotNow = pPlan->szNotNow;
++            return false;
++        }
++        if (!GetServeItUpGeometry(pFielder, v3At, pPlan))
++        {
++            return false;
++        }
++    }
++    pPlan->nTurnTicks = nTicks;
++    pPlan->v3Turned = v3At;
++    float fToWall = (fWallX - v3At.x) * fSign;
++    float fCos;
++    float fSin;
++    nlSinCos(&fSin, &fCos, pPlan->aChip);
++    float fInto = fCos * fSign;
++    float fChipWall = sServeItUpStartWall + sServeItUpStartTolerance;
++    *pRun = fToWall > fChipWall && fInto > 0.1f ? (fToWall - fChipWall) / fInto : 0.0f;
++    nlVec3Set(*pChip, v3At.x + *pRun * fCos, v3At.y + *pRun * fSin, 0.0f);
++    *pChipTime = (float)nTicks * fTick + *pRun / fRunSpeed;
++    return true;
++}
++
++
++bool PilotServeItUp::Judge(cFielder* pFielder, float* pSpotFree, float* pRun, nlVector3* pSpot, char* szWhy,
++    int nWhySize)
++{
++    szWhy[0] = '\0';
++    PilotServeItUp* pState = &sPilotServeItUp[pFielder->m_pTeam->m_nSide & 1];
++    const char* pWhyNot;
++    if (!IsReady(pFielder, &pWhyNot))
++    {
++        return false;
++    }
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    float fSign = GetServeItUpSign(pFielder);
++    float fToWall = (fSign * cField::GetGoalLineX(1U) - v3Position.x) * fSign;
++    float fAbsY = fabsf(v3Position.y);
++    float fSpeed = pFielder->m_DetChar.m_fActualSpeed;
++    static ServeItUpPlan sPlan[2];
++    ServeItUpPlan& plan = sPlan[pFielder->m_pTeam->m_nSide & 1];
++    char szPlan[500];
++    if (IsServeItUpStart(pFielder, v3Position))
++    {
++        plan.pNotNow = NULL;
++        plan.fChance = 1.0f;
++        nlVector3 v3Chip;
++        float fChipTime;
++        float fTurn;
++        float fRun;
++        bool bFits = GetServeItUpRun(pFielder, v3Position, pFielder->m_DetChar.m_aActualFacingDirection, fSpeed, &plan,
++                         &v3Chip, &fChipTime, &fTurn, &fRun)
++            && EvaluateServeItUp(pFielder, v3Chip, plan.aChip, fSpeed, fChipTime, &plan);
++        plan.fTurn = fTurn;
++        if (!bFits)
++        {
++            NoteTrickStartEv(pFielder, 1, 0.0f);
++            snprintf(szWhy, nWhySize, "%s", plan.pNotNow != NULL ? plan.pNotNow : "it does not fit");
++            return false;
++        }
++        char szRun[240];
++        *pRun = GetSelfPassRunChance(pFielder, plan.aChip, fChipTime, szRun, sizeof(szRun), false);
++        *pSpotFree = plan.fChance;
++        *pSpot = plan.v3Spot;
++        pState->mfStartEv = EvInterception(plan.fChance, *pRun, sEvTrickValue, EvRisk(pFielder, plan.v3Spot));
++        pState->mfChipTime = fChipTime;
++        pState->meSubState = SERVE_IT_UP_AIM;
++        pState->mnSide = plan.nSide;
++        pState->mv3Spot = plan.v3Spot;
++        pState->mv3Wall = plan.v3Wall;
++        pState->maChip = plan.aChip;
++        pState->mfSpotTime = plan.fSpotTime;
++        pState->mfSpotHeight = plan.fSpotHeight;
++        pState->mnHoldTicks = plan.nHold;
++        DescribeServeItUp(plan, szPlan, sizeof(szPlan));
++        snprintf(sszServeItUpStart[pFielder->m_pTeam->m_nSide & 1], sizeof(sszServeItUpStart[0]),
++            "Serve it Up, facing %.0f, speed %.1f, charge %.1f, %.1f in front of the end wall; a turn of %d ticks to "
++            "(%.1f, %.1f), then a run of %.1f to the chip at (%.1f, %.1f) in %.2f s (%s); %s",
++            SelfPassDegrees(pFielder->m_DetChar.m_aActualFacingDirection), fSpeed, GetBallChargeValue(g_pBall, 0), fToWall,
++            plan.nTurnTicks, plan.v3Turned.x, plan.v3Turned.y, fRun, v3Chip.x, v3Chip.y, fChipTime, szRun,
++            szPlan);
++        return true;
++    }
++    snprintf(szWhy, nWhySize, "not at its start (%.1f in front of the end wall, |y| %.1f)", fToWall, fAbsY);
++    return false;
++}
++
++void PilotServeItUp::JudgeRun(cFielder* pFielder, float* pEv, char* szWhy, int nWhySize)
++{
++    PilotServeItUp* pState = &sPilotServeItUp[pFielder->m_pTeam->m_nSide & 1];
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    int nTicks = GetFixedUpdateTask()->GetFrame() - pState->mnStateFrame;
++    float fLeft = pState->mfChipTime - (float)nTicks * fTick;
++    fLeft = (fLeft > 0.0f ? fLeft : 0.0f) + (float)sSelfPassChipReleaseTicks * fTick;
++    char szTackle[160];
++    float fTackle = GetPilotTurnRunTackle(pFielder, pState->maChip, fLeft, szTackle, sizeof(szTackle));
++    if (fTackle < 90.0f)
++    {
++        float fRisk = EvRisk(pFielder, pFielder->m_DetChar.m_v3Position);
++        *pEv = -fRisk;
++        snprintf(szWhy, nWhySize, "its aim on: %s, before the chip in %.2f s: lost there (risk %.3f)", szTackle, fLeft,
++            fRisk);
++        return;
++    }
++    *pEv = pState->mfStartEv;
++    snprintf(szWhy, nWhySize, "its aim on: the start's EV kept, no tackle under way before the chip in %.2f s (%d ticks "
++        "in)", fLeft, nTicks);
++}
++
++float PilotServeItUp::GetZoneValue(cFielder* pFielder, const nlVector3& v3Spot, float fArrive, unsigned short aFacing)
++{
++    int nSide = pFielder->m_pTeam->m_nSide & 1;
++    if (!IsServeItUpCharacter(pFielder) || fArrive > sServeItUpZoneJudgeTime
++        || !IsServeItUpStart(pFielder, v3Spot))
++    {
++        return -1.0f;
++    }
++    ServeItUpPlan plan;
++    nlVector3 v3Chip;
++    float fChipTime;
++    float fTurn;
++    float fRun;
++    if (!GetServeItUpRun(pFielder, v3Spot, aFacing, pFielder->GetRunningSpeed(), &plan, &v3Chip, &fChipTime, &fTurn, &fRun))
++    {
++        return 0.0f;
++    }
++    float fChip = fArrive + fChipTime;
++    float fFree = GetPilotSpotChance(pFielder, plan.v3Spot, fChip,
++        fChip + sfServeItUpFlight[nSide] - sServeItUpStartLateMargin, NULL, 0);
++    float fEv = EvInterception(fFree, 1.0f, sEvTrickValue, EvRisk(pFielder, plan.v3Spot));
++    fEv = fEv < 0.0f ? 0.0f : fEv;
++    if (g_pBall->m_pOwner == pFielder)
++    {
++        NoteTrickStartEv(pFielder, 1, fEv);
++    }
++    return fEv;
++}
++
++// Serve it Up: the trick's value by its spot's chance, else lost at the spot.
++class PilotServeItUpEvaluator : public PilotEvaluator
++{
++public:
++    virtual int GetAction() const { return PILOT_ACTION_SERVE_IT_UP; }
++    virtual const char* GetName() const { return "Serve it Up"; }
++
++    virtual bool IsPossible(const PilotSituation& s, const char** ppWhyNot)
++    {
++        return s.eState == PILOT_SERVE_IT_UP || PilotServeItUp::IsReady(s.pFielder, ppWhyNot);
++    }
++
++    virtual void Evaluate(const PilotSituation& s, PilotOption* pOption)
++    {
++        static char sszWhy[2][900];
++        char* szWhy = sszWhy[s.pFielder->m_pTeam->m_nSide & 1];
++        if (s.eState == PILOT_SERVE_IT_UP)
++        {
++            float fEv;
++            PilotServeItUp::JudgeRun(s.pFielder, &fEv, szWhy, sizeof(sszWhy[0]));
++            pOption->eState = PILOT_SERVE_IT_UP;
++            pOption->fEv = fEv;
++            SetPilotOptionWhy(pOption, "%s", szWhy);
++            return;
++        }
++        float fFree;
++        float fRun;
++        nlVector3 v3Spot;
++        if (!PilotServeItUp::Judge(s.pFielder, &fFree, &fRun, &v3Spot, szWhy, sizeof(sszWhy[0])))
++        {
++            pOption->bPossible = false;
++            pOption->pNotPossible = szWhy[0] != '\0' ? szWhy : NULL;
++            return;
++        }
++        float fRisk = EvRisk(s.pFielder, v3Spot);
++        pOption->eState = PILOT_SERVE_IT_UP;
++        pOption->v3Point = v3Spot;
++        pOption->fEv = EvInterception(fFree, fRun, sEvTrickValue, fRisk);
++        NoteTrickStartEv(s.pFielder, 1, pOption->fEv);
++        AddPilotEvTerm(pOption, "spot free", fFree);
++        AddPilotEvTerm(pOption, "run free", fRun);
++        AddPilotEvTerm(pOption, "risk", fRisk);
++        SetPilotOptionWhy(pOption, "Serve it Up fits: the trick %.2f, the spot free %.2f, the run free %.2f, else risk "
++            "%.3f: %s", sEvTrickValue, fFree, fRun, fRisk,
++            sszServeItUpStart[s.pFielder->m_pTeam->m_nSide & 1]);
++    }
++};
++static PilotServeItUpEvaluator sPilotServeItUpEvaluator;
++
++PilotEvaluator* GetPilotServeItUpEvaluator()
++{
++    return &sPilotServeItUpEvaluator;
++}
+ 
++bool PilotServeItUp::Update(cFielder* pFielder, float, PilotNext* pNext)
++{
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    unsigned short aFacing = pFielder->m_DetChar.m_aActualFacingDirection;
++    int nTicks = GetFixedUpdateTask()->GetFrame() - mnStateFrame;
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    const char* pEnd = NULL;
++    static char szReason[2][560];
++    char* pReason = szReason[pFielder->m_pTeam->m_nSide & 1];
++    switch (meSubState)
++    {
++    case SERVE_IT_UP_AIM:
++    {
++        if (pFielder->m_pBall == NULL || pFielder->m_eActionState != ACTION_RUNNING_WB)
++        {
++            pEnd = "ball or run lost while aiming the chip";
++            break;
++        }
++        ServeItUpPlan plan;
++        plan.pNotNow = NULL;
++        bool bGeometry = GetServeItUpGeometry(pFielder, v3Position, &plan);
++        if (bGeometry)
++        {
++            maChip = plan.aChip;
++            mv3Wall = plan.v3Wall;
++            mv3Spot = plan.v3Spot;
++        }
++        int nError = GetSelfPassAngleDelta(aFacing, maChip);
++        float fSign = GetServeItUpSign(pFielder);
++        float fToWall = (fSign * cField::GetGoalLineX(1U) - v3Position.x) * fSign;
++        bool bFar = fToWall > sServeItUpStartWall + sServeItUpStartTolerance;
++        if (nTicks == 0)
++        {
++            ServeItUpPlan run;
++            nlVector3 v3Chip;
++            float fChipTime = 0.0f;
++            float fTurn;
++            float fRun;
++            GetServeItUpRun(pFielder, v3Position, aFacing, pFielder->m_DetChar.m_fActualSpeed, &run, &v3Chip, &fChipTime,
++                &fTurn, &fRun);
++            mnMaxAimTicks = sServeItUpMaxAimTicks + (int)(SelfPassDegrees(nError) / sSelfPassExtraAimDegrees)
++                + (int)(fChipTime / fTick);
++        }
++        SteerPilot(pFielder, maChip, sServeItUpAimLead);
++        bool bSlow = pFielder->m_DetChar.m_fActualSpeed < sSelfPassMinRunSpeed;
++        float fWidth = GetScaledPlayerWidth(pFielder->GetTweaks(), pFielder->m_DetChar.m_fPlayerScale);
++        float fGoalie = nlSqrt(nlVec3DistanceSquared2D(v3Position, GetSelfPassGoalie(pFielder)), true);
++        bool bAtWall = fToWall < fWidth + sServeItUpAimWallStop;
++        if (nError > sServeItUpAimTolerance && (bAtWall || fGoalie < sServeItUpGoalieNear))
++        {
++            SelfPassLog(pFielder, "aim given up: %s (%.1f), facing %.0f, target %.0f (%.1f off) after %d ticks, %.1f in "
++                "front of the end wall, speed %.1f", bAtWall ? "the wall stopped him" : "the goalie is near",
++                bAtWall ? fToWall : fGoalie, SelfPassDegrees(aFacing), SelfPassDegrees(maChip), SelfPassDegrees(nError),
++                nTicks, fToWall, pFielder->m_DetChar.m_fActualSpeed);
++            pEnd = bAtWall ? "the wall stopped the aim" : "the goalie came near while aiming";
++            break;
++        }
++        if (nError > sServeItUpAimTolerance || bSlow || bFar || pFielder->GetCurrentAnimID() == 24
++            || pFielder->GetCurrentAnimID() == 25)
++        {
++            if (nTicks >= mnMaxAimTicks)
++            {
++                SelfPassLog(pFielder, "could not face the wall's point or reach the chip band: facing %.0f, target %.0f (%.1f "
++                    "off) after %d ticks, %.1f in front of the end wall, speed %.1f%s", SelfPassDegrees(aFacing),
++                    SelfPassDegrees(maChip), SelfPassDegrees(nError), nTicks, fToWall, pFielder->m_DetChar.m_fActualSpeed,
++                    bSlow ? " (too slow to chip)" : "");
++                pEnd = bFar ? "chip band not reached" : "target direction not reached";
++            }
++            break;
++        }
++        if (bGeometry)
++        {
++            ChooseServeItUpHold(pFielder, pFielder->m_DetChar.m_fActualSpeed, &plan);
++            mfSpotTime = plan.fSpotTime;
++            mfSpotHeight = plan.fSpotHeight;
++            mnHoldTicks = plan.nHold;
++        }
++        SelfPassLog(pFielder, "chip: after %d ticks of aiming at (%.1f, %.1f), facing %.0f (%.1f off the wall's point "
++            "(%.1f, %.1f)), the spot (%.1f, %.1f), speed %.1f, held %d ticks; the ball at the spot in %.2f s, height %.2f",
++            nTicks, v3Position.x, v3Position.y, SelfPassDegrees(aFacing), SelfPassDegrees(nError), mv3Wall.x, mv3Wall.y,
++            mv3Spot.x, mv3Spot.y, pFielder->m_DetChar.m_fActualSpeed, mnHoldTicks, mfSpotTime, mfSpotHeight);
++        sszServeItUpFollow[pFielder->m_pTeam->m_nSide & 1][0] = '\0';
++        sServeItUpKick[pFielder->m_pTeam->m_nSide & 1].pFielder = NULL;
++        mnShotFirstTick = -1;
++        pFielder->mActionRunPassVars.nHeldTicks = mnHoldTicks;
++        pFielder->InitActionRunningPass();
++        mpFielder = pFielder;
++        mbInFlight = true;
++        mbBounced = false;
++        meSubState = SERVE_IT_UP_CHIP;
++        mnStateFrame = GetFixedUpdateTask()->GetFrame();
++        break;
++    }
++    case SERVE_IT_UP_CHIP:
++    case SERVE_IT_UP_FOLLOW:
++    {
++        float fSign = GetServeItUpSign(pFielder);
++        const nlVector3& v3BallVelocity = g_pBall->m_v3Velocity;
++        if (IsServeItUpShooterDown(pFielder))
++        {
++            snprintf(pReason, 560, "knocked down (action %d)", (int)pFielder->m_eActionState);
++            pEnd = pReason;
++            break;
++        }
++        if (meSubState == SERVE_IT_UP_CHIP)
++        {
++            SteerPilot(pFielder, maChip);
++            if (pFielder->m_pBall == NULL)
++            {
++                SelfPassLog(pFielder, "ball away: tick %d after the chip, from (%.1f, %.1f, %.1f), velocity (%.1f, %.1f, up "
++                    "%.1f), direction %.0f", nTicks, g_pBall->m_v3Position.x, g_pBall->m_v3Position.y,
++                    g_pBall->m_v3Position.z, v3BallVelocity.x, v3BallVelocity.y, v3BallVelocity.z,
++                    SelfPassDegrees(nlATan2Angle(v3BallVelocity.y, v3BallVelocity.x)));
++                meSubState = SERVE_IT_UP_FOLLOW;
++                mv3LastBallVelocity = v3BallVelocity;
++                maFollow = nlATan2Angle(mv3Wall.y + (float)mnSide * sServeItUpFollowWallShift - v3Position.y,
++                    mv3Wall.x - v3Position.x);
++            }
++            else if (pFielder->m_eActionState != ACTION_RUNNING_PASS)
++            {
++                pEnd = "chip interrupted";
++            }
++            break;
++        }
++        if (g_pBall->m_pOwner != NULL && g_pBall->m_pOwner != pFielder)
++        {
++            pEnd = "ball taken by someone else";
++            break;
++        }
++        if (!mbBounced && v3BallVelocity.x * fSign < 0.0f && mv3LastBallVelocity.x * fSign > 0.0f)
++        {
++            mbBounced = true;
++            float fInNormal = fabsf(mv3LastBallVelocity.x);
++            float fInAlong = fabsf(mv3LastBallVelocity.y);
++            SelfPassLog(pFielder, "wall bounce: tick %d after the chip at (%.1f, %.1f, height %.1f): in (%.1f, %.1f, up %.1f), "
++                "out (%.1f, %.1f, up %.1f): into the wall x%.2f (planned %.2f), along it x%.2f (planned %.2f)",
++                nTicks, g_pBall->m_v3Position.x, g_pBall->m_v3Position.y, g_pBall->m_v3Position.z, mv3LastBallVelocity.x,
++                mv3LastBallVelocity.y, mv3LastBallVelocity.z, v3BallVelocity.x, v3BallVelocity.y, v3BallVelocity.z,
++                fInNormal > 0.01f ? fabsf(v3BallVelocity.x) / fInNormal : 0.0f, sServeItUpBounceNormal,
++                fInAlong > 0.01f ? fabsf(v3BallVelocity.y) / fInAlong : 0.0f, sServeItUpBounceAlong);
++        }
++        mv3LastBallVelocity = v3BallVelocity;
++        DesireSteering* pSteering = (DesireSteering*)GetFielderDesire(pFielder, FIELDER_DESIRE_STEERING);
++        float fLeft = mfSpotTime - (float)nTicks * fTick;
++        bool bCircle = pFielder->m_eActionState == ACTION_RUNNING_PASS;
++        bool bWait = !bCircle && fLeft > fTick && g_pBall->m_pOwner == NULL && !mbBounced;
++        float fToWall = (fSign * cField::GetGoalLineX(1U) - v3Position.x) * fSign;
++        bool bAfterBall = bCircle && (mbBounced || fToWall < sServeItUpFollowWallNear);
++        if (bAfterBall)
++        {
++            SteerPilotTo(pFielder, g_pBall->m_v3Position);
++        }
++        else if (bCircle)
++        {
++            SteerPilot(pFielder, maFollow);
++        }
++        else if (bWait)
++        {
++            nlVector3 v3Wait;
++            nlVec3Set(v3Wait, mv3Spot.x, mv3Spot.y + (float)mnSide * sServeItUpWaitOut, 0.0f);
++            SetTimedSteeringTarget(pSteering, v3Wait, nlATan2Angle(mv3Wall.y - v3Wait.y, mv3Wall.x - v3Wait.x), fLeft,
++                sServeItUpWaitRadius);
++        }
++        else
++        {
++            nlVector3 v3Target = mv3Spot;
++            if (mbBounced && g_pBall->m_pOwner == NULL)
++            {
++                PredictBallPosition(g_pBall, &v3Target, 3.0f * fTick);
++            }
++            SteerPilotTo(pFielder, v3Target);
++        }
++        bool bReach = mbBounced && pFielder->m_eActionState != ACTION_RUNNING_PASS && pFielder->CanContactLooseBall(false);
++        char* pFollow = sszServeItUpFollow[pFielder->m_pTeam->m_nSide & 1];
++        int nFollow = (int)strlen(pFollow);
++        if (nTicks % sServeItUpTraceStep == 0 && nFollow < (int)sizeof(sszServeItUpFollow[0]) - 1)
++        {
++            snprintf(pFollow + nFollow, sizeof(sszServeItUpFollow[0]) - nFollow, "%st%d %s(%.1f, %.1f) %.1f/s f%.0f%s, ball "
++                "(%.1f, %.1f, %.1f)", nFollow > 0 ? "; " : "", nTicks, bAfterBall ? "cb " : bCircle ? "c " : bWait ? "w " : "", v3Position.x,
++                v3Position.y,
++                pFielder->m_DetChar.m_fActualSpeed, SelfPassDegrees(aFacing), bReach ? " r" : "", g_pBall->m_v3Position.x,
++                g_pBall->m_v3Position.y, g_pBall->m_v3Position.z);
++        }
++        float fAim = mnSide > 0 ? -1.0f : 1.0f;
++        if (g_pBall->m_pOwner == pFielder && pFielder->m_pBall != NULL)
++        {
++            snprintf(pReason, 560, "the shot: picked the bounce up %.2f s after the chip at (%.1f, %.1f), %.1f from the "
++                "spot, aimed at the far (%s y) post", (float)nTicks * fTick, v3Position.x, v3Position.y,
++                nlSqrt(nlVec3DistanceSquared2D(v3Position, mv3Spot), true), fAim < 0.0f ? "-" : "+");
++            mbInFlight = false;
++            LogServeItUpFollow(pFielder);
++            pNext->eState = PILOT_SHOOT;
++            pNext->fAim = fAim;
++            pNext->pReason = pReason;
++            return true;
++        }
++        if (mbBounced && pFielder->m_eActionState != ACTION_RUNNING_PASS)
++        {
++            if (mnShotFirstTick < 0)
++            {
++                mnShotFirstTick = nTicks;
++                LogServeItUpFollow(pFielder);
++            }
++            ServeItUpKick& kick = sServeItUpKick[pFielder->m_pTeam->m_nSide & 1];
++            kick.pFielder = pFielder;
++            kick.nChipFrame = mnStateFrame;
++            kick.nShotFrame = GetFixedUpdateTask()->GetFrame();
++            kick.nFirstFrame = mnStateFrame + mnShotFirstTick;
++            kick.bStarted = false;
++            float fBallWall = (fSign * cField::GetGoalLineX(1U) - g_pBall->m_v3Position.x) * fSign;
++            const nlVector3& v3Goalie = GetSelfPassGoalie(pFielder);
++            snprintf(pReason, 560, "the shot: tick %d after the chip (asked for from tick %d%s), shooter at (%.1f, %.1f) "
++                "%.1f from the spot and %.1f from the ball, %.1f/s, facing %.0f, ball at (%.1f, %.1f, height %.1f) %.1f "
++                "from the end wall, the goalie at (%.1f, %.1f) %.1f from it, aimed at the far (%s y) post", nTicks,
++                mnShotFirstTick, bReach ? ", in reach" : "", v3Position.x, v3Position.y,
++                nlSqrt(nlVec3DistanceSquared2D(v3Position, mv3Spot), true),
++                nlSqrt(nlVec3DistanceSquared2D(v3Position, g_pBall->m_v3Position), true),
++                pFielder->m_DetChar.m_fActualSpeed, SelfPassDegrees(aFacing), g_pBall->m_v3Position.x,
++                g_pBall->m_v3Position.y, g_pBall->m_v3Position.z, fBallWall, v3Goalie.x, v3Goalie.y,
++                nlSqrt(nlVec3DistanceSquared2D(v3Goalie, g_pBall->m_v3Position), true), fAim < 0.0f ? "-" : "+");
++            pNext->eState = PILOT_SHOOT;
++            pNext->fAim = fAim;
++            pNext->pReason = pReason;
++            return true;
++        }
++        if ((float)nTicks * fTick > sServeItUpMaxFollowTime)
++        {
++            SelfPassLog(pFielder, "no shot: ball at (%.1f, %.1f, height %.1f), %.1f apart, %s, the wall %s",
++                g_pBall->m_v3Position.x, g_pBall->m_v3Position.y, g_pBall->m_v3Position.z,
++                nlSqrt(nlVec3DistanceSquared2D(g_pBall->m_v3Position, v3Position), true),
++                bReach ? "in reach" : "out of reach", mbBounced ? "hit" : "not hit");
++            pEnd = "no shot in time";
++        }
++        break;
++    }
++    }
++    if (pEnd != NULL)
++    {
++        SelfPassLog(pFielder, "ends: %s (at (%.1f, %.1f))", pEnd, v3Position.x, v3Position.y);
++        LogServeItUpFollow(pFielder);
++        mbInFlight = false;
++        pNext->eState = PILOT_DRIBBLE;
++        pNext->pReason = pEnd;
++        return true;
++    }
++    return false;
++}
++
++void WatchServeItUpKick(cFielder* pFielder)
++{
++    ServeItUpKick& kick = sServeItUpKick[pFielder->m_pTeam->m_nSide & 1];
++    int nFrame = GetFixedUpdateTask()->GetFrame();
++    if (kick.pFielder != pFielder || nFrame <= kick.nShotFrame)
++    {
++        return;
++    }
++    const nlVector3& v3Ball = g_pBall->m_v3Position;
++    float fSign = GetServeItUpSign(pFielder);
++    float fBallWall = (fSign * cField::GetGoalLineX(1U) - v3Ball.x) * fSign;
++    int nState = (int)g_pBall->meBallState;
++    if (nState == BALL_STATE_SHOT || nState == BALL_STATE_CHIP_SHOT)
++    {
++        const nlVector3& v3Goalie = GetSelfPassGoalie(pFielder);
++        Goalie* pGoalie = pFielder->m_pTeam->GetOtherTeam()->GetGoalie();
++        CarrierLog("%s: Serve it Up: the kick: tick %d after the chip (the shot started at tick %d, asked for from tick "
++                   "%d: %d ticks to the kick), ball at (%.1f, %.1f, height %.1f) %.1f from the end wall, %.1f/s; the "
++                   "goalie at (%.1f, %.1f) %.1f from it (action %d), shooter at (%.1f, %.1f)",
++            GetCarrierLabel(pFielder), nFrame - kick.nChipFrame, kick.nShotFrame - kick.nChipFrame,
++            kick.nFirstFrame - kick.nChipFrame, nFrame - kick.nShotFrame, v3Ball.x, v3Ball.y, v3Ball.z, fBallWall,
++            nlSqrt(g_pBall->m_v3Velocity.GetLengthSq3D(), true), v3Goalie.x, v3Goalie.y,
++            nlSqrt(nlVec3DistanceSquared2D(v3Goalie, v3Ball), true),
++            pGoalie != NULL ? (int)pGoalie->mGoalieActionState : -1, pFielder->m_DetChar.m_v3Position.x,
++            pFielder->m_DetChar.m_v3Position.y);
++        kick.pFielder = NULL;
++        return;
++    }
++    if (pFielder->m_eActionState == ACTION_LOOSE_BALL_SHOT)
++    {
++        kick.bStarted = true;
++    }
++    else if (!kick.bStarted)
++    {
++        kick.pFielder = NULL;
++        return;
++    }
++    if (pFielder->m_eActionState != ACTION_LOOSE_BALL_SHOT || g_pBall->m_pOwner != NULL
++        || (float)(nFrame - kick.nShotFrame) * FixedUpdateTask::GetPhysicsUpdateTick() > sServeItUpKickWatchTime)
++    {
++        CarrierLog("%s: Serve it Up: no kick: tick %d after the chip (the shot started at tick %d), action %d, ball state "
++                   "%d%s at (%.1f, %.1f, height %.1f) %.1f from the end wall",
++            GetCarrierLabel(pFielder), nFrame - kick.nChipFrame, kick.nShotFrame - kick.nChipFrame,
++            (int)pFielder->m_eActionState, nState, g_pBall->m_pOwner != NULL ? ", owned" : "", v3Ball.x, v3Ball.y,
++            v3Ball.z, fBallWall);
++        kick.pFielder = NULL;
++    }
++}
+ 
+ #endif

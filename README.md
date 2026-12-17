@@ -13,13 +13,13 @@ This is an unofficial mod and not part of Recharged. Please report problems [her
 - [x] **Dribbling:** Tries to pick the best ways to dribble past defenders
 - [x] **Backslides:** Will do backslides when appropriate
 - [x] **Tricks:** Self Pass and Serve it Up
+- [x] **Better movement:** Uses Z-Chips for positioning
 - [x] **Shells:** Thrown at the defender who is about to tackle
 
 ## Planned
 
 - [ ] **Better defense:** Chasing, pressing, slides and tackles (currently the original AI is used for defense)
 - [ ] **More tricks:** Belgium Waffle, Quick Pick, Serve it In, Midcourt Chip and more
-- [ ] **Better movement:** Short Z-Chips
 - [ ] **Difficulty levels:** From insane reflexes to fair but strong
 - [ ] **Items:** Smarter use of every item (so far only shells while dribbling)
 - [ ] **A gameplan for all characters:** Optimize gameplay for all characters (so far only Waluigi and Boo have been optimized)

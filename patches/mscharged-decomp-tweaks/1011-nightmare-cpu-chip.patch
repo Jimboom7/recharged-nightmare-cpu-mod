@@ -1,0 +1,1820 @@
+Subject: Nightmare CPU: the Chip
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+The pilot (1001) dribbling chips the ball ahead with a 1-tick running pass
+(InitActionRunningPass), straight on or at a small angle off a nearby
+sideline, and runs after it at the running pass's turbo. The chooser (1003)
+weighs it like a Dribble way (1005) at the same horizon: his path with the
+turn, the turbo and the pickup, the ball's own flight and bounces, no
+expected hit before the pickup and nobody at the ball first, plus a small
+part for the charge it gains. Its evaluator and state.
+
+diff --git a/include/Game/AI/AiUtil.h b/include/Game/AI/AiUtil.h
+index 9230cabb4d69..133ca5e9b583 100644
+--- a/include/Game/AI/AiUtil.h
++++ b/include/Game/AI/AiUtil.h
+@@ -44,6 +44,8 @@ bool IsNightmareTeam(cTeam* pTeam);
+ // and the whole scene to the detail log.
+ void CarrierLog(const char* format, ...);
+ void CarrierLogDetail(const char* szDetail, const char* format, ...);
++// A line to the detail log alone.
++void CarrierDetailLine(const char* format, ...);
+ // Timing sections of the Nightmare CPU's code, for the logs only.
+ enum eNightmareTime
+ {
+diff --git a/src/Game/AI/AiUtil.cpp b/src/Game/AI/AiUtil.cpp
+index 1b7f4fce8a1c..383bd885a205 100644
+--- a/src/Game/AI/AiUtil.cpp
++++ b/src/Game/AI/AiUtil.cpp
+@@ -1117,6 +1117,22 @@ static void WriteCarrierLog(const char* szDetail, const char* format, va_list ar
+     }
+ }
+ 
++// A line to the detail log alone.
++void CarrierDetailLine(const char* format, ...)
++{
++    if (!IsNightmareTraceOn() || !sbDebugLog || spDetailLog == NULL)
++    {
++        return;
++    }
++    static char message[12000];
++    va_list args;
++    va_start(args, format);
++    vsnprintf(message, sizeof(message), format, args);
++    va_end(args);
++    int nFrame = GetFixedUpdateTask()->GetFrame();
++    WriteDetailLog("[frame %d, %.2f s] %s\n", nFrame, (float)nFrame * FixedUpdateTask::GetPhysicsUpdateTick(), message);
++}
++
+ void CarrierLog(const char* format, ...)
+ {
+     va_list args;
+diff --git a/src/Game/AI/DesireRunToNet.cpp b/src/Game/AI/DesireRunToNet.cpp
+index c669295e84ed..661fc0bbe4ca 100644
+--- a/src/Game/AI/DesireRunToNet.cpp
++++ b/src/Game/AI/DesireRunToNet.cpp
+@@ -6863,6 +6863,1449 @@ static PilotChargeEvaluator sPilotChargeEvaluator;
+ static PilotDekeEvaluator sPilotDekeEvaluator;
+ static PilotShellEvaluator sPilotShellEvaluator;
+ 
++// Chip: a kick-ahead while dribbling (a running pass with the shortest hold).
++// He chases the ball at turbo speed until he picks it up again. One candidate
++// per Dribble way, valued by what he can do at the pickup and by the chance
++// that nobody gets there first.
++static float sDribbleChipRetryTime = 1.0f;
++// The aim's least lead.
++static float sDribbleChipAimLead = 0.1f;
++// The aim's tolerance and its longest time.
++static unsigned short sDribbleChipAimTolerance = 0x02D8; // 4 degrees
++static int sDribbleChipMaxAimTicks = 20;
++// The hold, the kick and the end of the running pass, in ticks.
++static int sDribbleChipHoldTicks = 1;
++static int sDribbleChipKickTicks = 3;
++static int sDribbleChipActionLateTicks = 2;
++// When and how the game lets him pick the ball up again.
++static float sDribbleChipNoPickupTime = 0.25f;
++static float sDribbleChipPickupReach = 0.18f;
++static float sDribbleChipPickupHeight = 0.66f;
++static float sDribbleChipPickupSpeed = 15.0f;
++// The ball's flight: its radius, the brake on the first bounces, rolling and wall bounces.
++static float sDribbleChipBallRadius = 0.18f;
++static float sDribbleChipBounceBrake = 2.8f;
++static int sDribbleChipBrakeBounces = 2;
++static float sDribbleChipRollShare = 0.6f;
++static float sDribbleChipBounceMin = 0.5f;
++static float sDribbleChipWallNormal = 0.32f;
++static float sDribbleChipWallAlong = 0.90f;
++static float sDribbleChipWallMaxSpeed = 15.0f;
++// The latest pickup.
++static float sDribbleChipMaxPickup = 1.8f;
++// No pickup this close to the opponents' end wall.
++static float sDribbleChipEndRoom = 4.0f;
++// No chip toward his own goal mouth.
++static float sDribbleChipOwnEnd = 5.0f;
++static float sDribbleChipOwnGoalY = 6.0f;
++// How far ahead of the ball the running pass and the chase after it steer.
++static float sDribbleChipSteerLead = 0.3f;
++static float sDribbleChipFollowLead = 0.06f;
++// A lunge must get the ball this much earlier than the run; its get-up time
++// and the value of each second the ball is his earlier.
++static float sDribbleChipLungeGain = 0.1f;
++static float sDribbleChipLungeGetUp = 0.2f;
++static float sEvChipLungeEarly = 0.06f;
++static const int DRIBBLE_CHIP_LUNGE_STEPS = 60;
++// The lunge's possible starts, every few ticks along his run.
++static int sDribbleChipLungeStride = 2;
++extern float gRunningPassShortHoldSpeedBoost;
++extern float gRunningPassLongHoldSpeedBoost;
++extern float gRunningPassMaxHoldDuration;
++extern float gRunningPassShortHoldVerticalSpeed;
++extern float gRunningPassLongHoldVerticalSpeed;
++extern float gRunningPassMinSpeed;
++extern float gRunningPassLowSpeedCharge;
++extern float gRunningPassHighSpeedCharge;
++extern bool gbUseTurboCharging;
++extern float g_BallBounceGround;
++extern float g_BallRollingResistance;
++
++// The ball's path after the kick, a point per tick.
++struct DribbleChipBall
++{
++    // His motion's direction at each point (an end is valued facing it).
++    unsigned short aaMove[DRIBBLE_PATH_POINTS];
++    float afX[DRIBBLE_PATH_POINTS];
++    float afY[DRIBBLE_PATH_POINTS];
++    float afZ[DRIBBLE_PATH_POINTS];
++    float afSpeed[DRIBBLE_PATH_POINTS];
++};
++
++struct DribbleChipFlight
++{
++    nlVector3 v3Position;
++    nlVector3 v3Velocity;
++    bool bRolling;
++    int nBounces;
++    // Its contacts with a wall (a chip off the wall).
++    int nWalls;
++};
++
++// One tick of the ball's flight: drag, gravity, bounces, rolling and the walls.
++static void StepDribbleChipBall(DribbleChipFlight* pFlight, float fTick, bool* pBounced)
++{
++    float fAir = g_pBall->m_pPhysicsBall->GetBallAirResistance();
++    float fGravity = g_pBall->m_pPhysicsBall->GetGravity();
++    nlVector3& v3P = pFlight->v3Position;
++    nlVector3& v3V = pFlight->v3Velocity;
++    *pBounced = false;
++    v3V.x -= fAir * v3V.x * fTick;
++    v3V.y -= fAir * v3V.y * fTick;
++    if (pFlight->bRolling)
++    {
++        float fSpeed = nlSqrt(v3V.x * v3V.x + v3V.y * v3V.y, true);
++        float fLoss = sDribbleChipRollShare * g_pGame->mpTerrain->GetRollingResistance(g_BallRollingResistance) * fTick;
++        float fScale = fSpeed > fLoss ? (fSpeed - fLoss) / fSpeed : 0.0f;
++        v3V.x *= fScale;
++        v3V.y *= fScale;
++        v3V.z = 0.0f;
++    }
++    else
++    {
++        v3V.z += (v3V.z > 0.0f ? -fAir * v3V.z : g_BallAirResistance * v3V.z) * fTick + fGravity * fTick;
++    }
++    v3P.x += v3V.x * fTick;
++    v3P.y += v3V.y * fTick;
++    v3P.z += v3V.z * fTick;
++    if (!pFlight->bRolling && v3P.z < sDribbleChipBallRadius && v3V.z < 0.0f)
++    {
++        *pBounced = true;
++        v3P.z = sDribbleChipBallRadius;
++        v3V.z = -v3V.z * g_pGame->mpTerrain->GetRestitution(g_BallBounceGround);
++        float fSpeed = nlSqrt(v3V.x * v3V.x + v3V.y * v3V.y, true);
++        float fBrake = pFlight->nBounces < sDribbleChipBrakeBounces ? sDribbleChipBounceBrake : 0.0f;
++        float fScale = fSpeed > fBrake ? (fSpeed - fBrake) / fSpeed : 0.0f;
++        v3V.x *= fScale;
++        v3V.y *= fScale;
++        pFlight->nBounces++;
++        if (v3V.z < sDribbleChipBounceMin)
++        {
++            v3V.z = 0.0f;
++            pFlight->bRolling = true;
++        }
++    }
++    float fRoom = GetPilotWallRoom(v3P.x, v3P.y);
++    if (fRoom < sDribbleChipBallRadius)
++    {
++        float fNX;
++        float fNY;
++        GetPilotWallNormal(v3P.x, v3P.y, &fNX, &fNY);
++        float fInto = v3V.x * fNX + v3V.y * fNY;
++        if (fInto < 0.0f)
++        {
++            float fAlongX = v3V.x - fInto * fNX;
++            float fAlongY = v3V.y - fInto * fNY;
++            v3V.x = sDribbleChipWallAlong * fAlongX - sDribbleChipWallNormal * fInto * fNX;
++            v3V.y = sDribbleChipWallAlong * fAlongY - sDribbleChipWallNormal * fInto * fNY;
++            float fSpeed = nlSqrt(v3V.x * v3V.x + v3V.y * v3V.y, true);
++            if (fSpeed > sDribbleChipWallMaxSpeed)
++            {
++                v3V.x *= sDribbleChipWallMaxSpeed / fSpeed;
++                v3V.y *= sDribbleChipWallMaxSpeed / fSpeed;
++            }
++            pFlight->nWalls++;
++        }
++        v3P.x += (sDribbleChipBallRadius - fRoom) * fNX;
++        v3P.y += (sDribbleChipBallRadius - fRoom) * fNY;
++    }
++}
++
++// The loose ball's flight as it is now.
++static void GetDribbleChipFlightNow(int nBounces, DribbleChipFlight* pFlight)
++{
++    pFlight->v3Position = g_pBall->m_v3Position;
++    pFlight->v3Velocity = g_pBall->m_v3Velocity;
++    pFlight->bRolling = pFlight->v3Position.z <= sDribbleChipBallRadius + 0.02f
++        && fabsf(pFlight->v3Velocity.z) < sDribbleChipBounceMin;
++    pFlight->nBounces = nBounces;
++    pFlight->nWalls = 0;
++}
++
++// Reaching a loose ball by running or by a lunge. A lunge is the first slide
++// aim that meets the ball's flight inside the walls; a teammate in its way
++// stops it, and so does an opponent who would win against it.
++struct DribbleChipLungeAim
++{
++    float fAimTime;
++    float fMeet;
++    nlVector3 v3Meet;
++    float fDX;
++    float fDY;
++    cFielder* apKnock[4];
++    int nKnock;
++    cPlayer* pStops;
++};
++
++static bool FindDribbleChipLungeAim(cFielder* pFielder, const nlVector3& v3From, const DribbleChipFlight& ball,
++    float fPickupFrom, float fOthersFrom, DribbleChipLungeAim* pAim)
++{
++    PlayerTweaks* pTweaks = pFielder->GetTweaks();
++    float fWidth = GetScaledPlayerWidth(pTweaks, pFielder->GetPlayerScale());
++    float fColumn = 0.0f;
++    pFielder->m_pPhysicsCharacter->GetRadius(&fColumn);
++    float fReachSq = (fColumn + sDribbleChipBallRadius) * (fColumn + sDribbleChipBallRadius);
++    CarrierSlide slide;
++    GetCarrierSlide(pFielder, &slide);
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    int nSteps = (int)((slide.fSlideTime + slide.fDecelTime) / fTick) + 1;
++    nSteps = nSteps < DRIBBLE_CHIP_LUNGE_STEPS ? nSteps : DRIBBLE_CHIP_LUNGE_STEPS;
++    nlVector3 av3Ball[DRIBBLE_CHIP_LUNGE_STEPS];
++    float afDistance[DRIBBLE_CHIP_LUNGE_STEPS];
++    DribbleChipFlight flight = ball;
++    for (int k = 0; k < nSteps; k++)
++    {
++        if (k > 0)
++        {
++            bool bBounced;
++            StepDribbleChipBall(&flight, fTick, &bBounced);
++        }
++        av3Ball[k] = flight.v3Position;
++        afDistance[k] = GetCarrierSlideDistance(slide, (float)k * fTick);
++    }
++    const nlVector3& v3Now = ball.v3Position;
++    const nlVector3& v3Velocity = ball.v3Velocity;
++    for (int a = 1; a < nSteps; a++)
++    {
++        float fAim = (float)a * fTick;
++        float fDX = v3Now.x + v3Velocity.x * fAim - v3From.x;
++        float fDY = v3Now.y + v3Velocity.y * fAim - v3From.y;
++        float fLength = nlSqrt(fDX * fDX + fDY * fDY, true);
++        if (fLength < 0.01f)
++        {
++            continue;
++        }
++        fDX /= fLength;
++        fDY /= fLength;
++        int nMeet = -1;
++        for (int k = 0; k < nSteps && afDistance[k] >= 0.0f && nMeet < 0; k++)
++        {
++            float fGapX = v3From.x + afDistance[k] * fDX - av3Ball[k].x;
++            float fGapY = v3From.y + afDistance[k] * fDY - av3Ball[k].y;
++            float fGapZ = av3Ball[k].z - sDribbleChipBallRadius;
++            bool bAhead = -(fGapX * fDX + fGapY * fDY) > 0.0f;
++            if ((float)k * fTick >= fPickupFrom && bAhead && fGapX * fGapX + fGapY * fGapY + fGapZ * fGapZ <= fReachSq)
++            {
++                nMeet = k;
++            }
++        }
++        if (nMeet < 0)
++        {
++            continue;
++        }
++        bool bWall = false;
++        for (int k = 0; k < nSteps && afDistance[k] >= 0.0f && !bWall; k++)
++        {
++            bWall = GetPilotWallRoom(v3From.x + afDistance[k] * fDX, v3From.y + afDistance[k] * fDY) < fWidth;
++        }
++        if (bWall)
++        {
++            continue;
++        }
++        pAim->fAimTime = fAim;
++        pAim->fMeet = (float)nMeet * fTick;
++        pAim->v3Meet = av3Ball[nMeet];
++        pAim->fDX = fDX;
++        pAim->fDY = fDY;
++        pAim->nKnock = 0;
++        pAim->pStops = NULL;
++        float fRadius = 0.0f;
++        pFielder->m_pPhysicsCharacter->GetRadius(&fRadius);
++        for (int i = 0; i < 8 && pAim->pStops == NULL; i++)
++        {
++            cTeam* pTeam = i < 4 ? pFielder->m_pTeam->GetOtherTeam() : pFielder->m_pTeam;
++            cFielder* pOther = pTeam->GetFielder(i & 3);
++            if (pOther == NULL || pOther == pFielder || !pOther->mbTangible || pOther->IsFallenDown())
++            {
++                continue;
++            }
++            float fOtherRadius = 0.0f;
++            pOther->m_pPhysicsCharacter->GetRadius(&fOtherRadius);
++            float fContactSq = (fRadius + fOtherRadius) * (fRadius + fOtherRadius);
++            float fMaxWay = 99.0f;
++            if (pOther->IsSlideAttacking())
++            {
++                nlVector3 v3SlideEnd;
++                GetPilotSlideEnd(pOther, &v3SlideEnd);
++                fMaxWay = GetCarrierDistance(pOther->m_DetChar.m_v3Position, v3SlideEnd);
++            }
++            for (int j = 0; j < nSteps && afDistance[j] >= 0.0f; j++)
++            {
++                float fTime = fOthersFrom + (float)j * fTick;
++                nlVector3 v3Us;
++                nlVec3Set(v3Us, v3From.x + afDistance[j] * fDX, v3From.y + afDistance[j] * fDY, 0.0f);
++                nlVector3 v3Them;
++                float fTheirSpeed;
++                bool bSliding = GetBackslideOtherAt(pOther, fTime, fMaxWay, &v3Them, &fTheirSpeed);
++                float fWX = v3Us.x - v3Them.x;
++                float fWY = v3Us.y - v3Them.y;
++                if (fWX * fWX + fWY * fWY < fContactSq)
++                {
++                    bool bSlideWins = bSliding
++                        && DoesBackslideOtherWin(pFielder, v3Us,
++                            GetBackslideSpeedAt((float)j * fTick, slide.fSpeed, slide.fEndSpeed, slide.fSlideTime,
++                                slide.fDecelTime),
++                            fDX, fDY, j >= nMeet, pOther, v3Them, fTheirSpeed);
++                    bool bWins = i >= 4 || pOther->IsInvincibleChars() || pOther->IsSuperGrowActive() || bSlideWins
++                        || pOther->m_eActionState == ACTION_HIT;
++                    if (bWins)
++                    {
++                        pAim->pStops = pOther;
++                    }
++                    else if (pAim->nKnock < 4)
++                    {
++                        pAim->apKnock[pAim->nKnock++] = pOther;
++                    }
++                    break;
++                }
++            }
++        }
++        return true;
++    }
++    return false;
++}
++
++// Chasing the ball after a chip: his run to it at turbo speed, and the first
++// lunge that gets it clearly earlier than the run. Times are from now.
++struct PilotChaseStart
++{
++    nlVector3 v3Position;
++    float fSpeed;
++    unsigned short aMove;
++    float fFrom;
++    float fNoPickup;
++    float fBallNoPickup;
++    DribbleChipFlight ball;
++    int nLungeStarts;
++    float fMaxTime;
++};
++
++struct PilotChaseRun
++{
++    bool bFound;
++    float fTime;
++    nlVector3 v3Spot;
++    float fSpeed;
++    unsigned short aMove;
++    // The ball's wall contacts before it (a chip off the wall).
++    int nWalls;
++    const char* pWhyNot;
++};
++
++struct PilotChaseLunge
++{
++    bool bFound;
++    float fStart;
++    DribbleChipLungeAim aim;
++    float fMeet;
++    nlVector3 v3End;
++    float fEnd;
++    float fEndSpeed;
++    unsigned short aMove;
++};
++
++static void ChasePilotBall(cFielder* pFielder, const PilotChaseStart& start, PilotChaseRun* pRun, PilotChaseLunge* pLunge,
++    DribblePath* pPath, DribbleChipBall* pBall, int nFirst)
++{
++    static DribbleChipFlight saFlight[DRIBBLE_PATH_POINTS];
++    static float safX[DRIBBLE_PATH_POINTS];
++    static float safY[DRIBBLE_PATH_POINTS];
++    static unsigned short saaMove[DRIBBLE_PATH_POINTS];
++    static char sszWhy[2][120];
++    char* szWhy = sszWhy[pFielder->m_pTeam->m_nSide & 1];
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    PlayerTweaks* pTweaks = pFielder->GetTweaks();
++    float fTurbo = pFielder->GetSpeedPowerupAdjusted(GetTurboSpeed(pTweaks));
++    float fSeek = GetRunTurnSpeed(pTweaks);
++    float fFalloff = GetRunTurnFalloff(pTweaks);
++    float fAccel = GetRunAccel(pTweaks);
++    float fDecel = GetRunDecel(pTweaks);
++    float fWidth = GetCarrierWidth(pFielder);
++    float fStartRoom = GetPilotWallRoom(start.v3Position.x, start.v3Position.y) - sDribbleWallStart;
++    float fMinRoom = fWidth < fStartRoom ? fWidth : fStartRoom;
++    int nLead = (int)(sDribbleChipFollowLead / fTick + 0.5f);
++    int nMax = DRIBBLE_PATH_POINTS - 1 - nFirst;
++    int nLimit = (int)((start.fMaxTime - start.fFrom) / fTick + 0.5f);
++    nMax = nMax < nLimit ? nMax : nLimit;
++    nMax = nMax > 0 ? nMax : 0;
++    int nLast = nMax + nLead < DRIBBLE_PATH_POINTS - 1 ? nMax + nLead : DRIBBLE_PATH_POINTS - 1;
++    saFlight[0] = start.ball;
++    for (int k = 1; k <= nLast; k++)
++    {
++        saFlight[k] = saFlight[k - 1];
++        bool bBounced;
++        StepDribbleChipBall(&saFlight[k], fTick, &bBounced);
++    }
++    float fPickupAfter = start.fNoPickup > start.fBallNoPickup ? start.fNoPickup : start.fBallNoPickup;
++    float fReach = fWidth + sDribbleChipPickupReach;
++    float fX = start.v3Position.x;
++    float fY = start.v3Position.y;
++    float fSpeed = start.fSpeed;
++    unsigned short aMove = start.aMove;
++    float fCos;
++    float fSin;
++    nlSinCos(&fSin, &fCos, aMove);
++    safX[0] = fX;
++    safY[0] = fY;
++    saaMove[0] = aMove;
++    int nPickup = -1;
++    pRun->bFound = false;
++    pRun->pWhyNot = NULL;
++    for (int k = 0; k < nMax && nPickup < 0; k++)
++    {
++        const nlVector3& v3Target = saFlight[k + nLead < nLast ? k + nLead : nLast].v3Position;
++        float fToX = v3Target.x - fX;
++        float fToY = v3Target.y - fY;
++        unsigned short aSteer = fToX * fToX + fToY * fToY > 0.0025f ? nlATan2Angle(fToY, fToX) : aMove;
++        unsigned short aNext = SeekDirection(aMove, aSteer, fSeek, fFalloff, fTick);
++        if (aNext != aMove)
++        {
++            nlSinCos(&fSin, &fCos, aNext);
++        }
++        aMove = aNext;
++        fSpeed = SeekSpeed(fSpeed, fTurbo, fAccel, fDecel, fTick);
++        float fNextX = fX + fTick * fSpeed * fCos;
++        float fNextY = fY + fTick * fSpeed * fSin;
++        float fRoom = GetPilotWallRoom(fNextX, fNextY);
++        if (fRoom < fMinRoom)
++        {
++            float fNormalX;
++            float fNormalY;
++            GetPilotWallNormal(fNextX, fNextY, &fNormalX, &fNormalY);
++            fNextX += (fMinRoom - fRoom) * fNormalX;
++            fNextY += (fMinRoom - fRoom) * fNormalY;
++            float fMoved = nlSqrt((fNextX - fX) * (fNextX - fX) + (fNextY - fY) * (fNextY - fY), true) / fTick;
++            if (fMoved < sDribbleWallSlide * fSpeed)
++            {
++                snprintf(szWhy, sizeof(sszWhy[0]), "runs into the wall at (%.1f, %.1f) in %.2f s", fNextX, fNextY,
++                    start.fFrom + (float)(k + 1) * fTick);
++                pRun->pWhyNot = szWhy;
++                nMax = k;
++                break;
++            }
++            fSpeed = fMoved < fSpeed ? fMoved : fSpeed;
++        }
++        fX = fNextX;
++        fY = fNextY;
++        safX[k + 1] = fX;
++        safY[k + 1] = fY;
++        saaMove[k + 1] = aMove;
++        const DribbleChipFlight& flight = saFlight[k + 1];
++        float fDX = flight.v3Position.x - fX;
++        float fDY = flight.v3Position.y - fY;
++        if ((float)(k + 1) * fTick >= fPickupAfter && fDX * fDX + fDY * fDY <= fReach * fReach
++            && flight.v3Position.z <= sDribbleChipPickupHeight
++            && nlSqrt(flight.v3Velocity.GetLengthSq3D(), true) <= sDribbleChipPickupSpeed && fDX * fCos + fDY * fSin > 0.0f)
++        {
++            nPickup = k + 1;
++        }
++    }
++    int nPoints = nPickup >= 0 ? nPickup : nMax;
++    if (nPickup >= 0)
++    {
++        pRun->bFound = true;
++        pRun->fTime = start.fFrom + (float)nPickup * fTick;
++        nlVec3Set(pRun->v3Spot, safX[nPickup], safY[nPickup], 0.0f);
++        pRun->fSpeed = fSpeed;
++        pRun->aMove = aMove;
++        pRun->nWalls = saFlight[nPickup].nWalls;
++    }
++    else if (pRun->pWhyNot == NULL)
++    {
++        const nlVector3& v3Ball = saFlight[nPoints].v3Position;
++        snprintf(szWhy, sizeof(sszWhy[0]), "not his again within %.1f s (%.1f from the ball then, ball %.1f/s, height "
++            "%.1f)", start.fMaxTime, nlSqrt((v3Ball.x - fX) * (v3Ball.x - fX) + (v3Ball.y - fY) * (v3Ball.y - fY), true),
++            nlSqrt(saFlight[nPoints].v3Velocity.GetLengthSq3D(), true), v3Ball.z);
++        pRun->pWhyNot = szWhy;
++    }
++    for (int k = 0; k <= nPoints; k++)
++    {
++        if (pPath != NULL)
++        {
++            pPath->afX[nFirst + k] = safX[k];
++            pPath->afY[nFirst + k] = safY[k];
++        }
++        if (pBall != NULL)
++        {
++            pBall->aaMove[nFirst + k] = saaMove[k];
++            pBall->afX[nFirst + k] = saFlight[k].v3Position.x;
++            pBall->afY[nFirst + k] = saFlight[k].v3Position.y;
++            pBall->afZ[nFirst + k] = saFlight[k].v3Position.z;
++            pBall->afSpeed[nFirst + k] = nlSqrt(saFlight[k].v3Velocity.GetLengthSq3D(), true);
++        }
++    }
++    if (pPath != NULL)
++    {
++        pPath->nPoints = nFirst + nPoints + 1;
++        nlVec3Set(pPath->v3EndVelocity, fSpeed * fCos, fSpeed * fSin, 0.0f);
++        pPath->fMaxSpeed = fSpeed > pPath->fMaxSpeed ? fSpeed : pPath->fMaxSpeed;
++    }
++    if (pLunge == NULL)
++    {
++        return;
++    }
++    pLunge->bFound = false;
++    float fBy = (pRun->bFound ? pRun->fTime : start.fMaxTime) - sDribbleChipLungeGain;
++    int nStarts = 0;
++    for (int k = 0; k < nPoints && nStarts < start.nLungeStarts; k += sDribbleChipLungeStride)
++    {
++        if (saFlight[k].nBounces < 1)
++        {
++            continue;
++        }
++        nStarts++;
++        float fAt = (float)k * fTick;
++        float fPickupFrom = fPickupAfter - fAt + fTick;
++        nlVector3 v3From;
++        nlVec3Set(v3From, safX[k], safY[k], 0.0f);
++        DribbleChipLungeAim aim;
++        if (!FindDribbleChipLungeAim(pFielder, v3From, saFlight[k], fPickupFrom, start.fFrom + fAt, &aim)
++            || aim.pStops != NULL)
++        {
++            continue;
++        }
++        float fMeet = start.fFrom + fAt + aim.fMeet;
++        if (fMeet > fBy)
++        {
++            break;
++        }
++        CarrierSlide slide;
++        GetCarrierSlide(pFielder, &slide);
++        float fJog = pFielder->GetSpeedPowerupAdjusted(GetJogSpeed(pTweaks));
++        slide.fEndSpeed = fJog;
++        float fSlideTime = slide.fSlideTime + slide.fDecelTime;
++        float fLength = GetCarrierSlideDistance(slide, fSlideTime - 0.001f);
++        fLength = (fLength > 0.0f ? fLength : 0.0f) + fJog * sDribbleChipLungeGetUp;
++        float fEdgeX = fabsf(cField::GetGoalLineX(1U)) - fWidth;
++        float fEdgeY = fabsf(cField::GetSidelineY(1U)) - fWidth;
++        float fEndX = v3From.x + fLength * aim.fDX;
++        float fEndY = v3From.y + fLength * aim.fDY;
++        fEndX = fEndX < -fEdgeX ? -fEdgeX : fEndX > fEdgeX ? fEdgeX : fEndX;
++        fEndY = fEndY < -fEdgeY ? -fEdgeY : fEndY > fEdgeY ? fEdgeY : fEndY;
++        pLunge->bFound = true;
++        pLunge->fStart = start.fFrom + fAt;
++        pLunge->aim = aim;
++        pLunge->fMeet = fMeet;
++        nlVec3Set(pLunge->v3End, fEndX, fEndY, 0.0f);
++        pLunge->fEnd = pLunge->fStart + fSlideTime + sDribbleChipLungeGetUp;
++        pLunge->fEndSpeed = fJog;
++        pLunge->aMove = nlATan2Angle(aim.fDY, aim.fDX);
++        break;
++    }
++}
++
++// An end of the chip (the pickup or a lunge's end), valued like a received pass.
++struct DribbleChipEnd
++{
++    PilotEnd end;
++    PilotEndParts parts;
++    float fEnd;
++    float fKeep;
++    float fEv;
++    float fLane;
++    cPlayer* pLane;
++};
++
++// Values the end again, keeping its run.
++static void ValueDribbleChipEndAgain(cFielder* pFielder, DribbleChipEnd* pEnd)
++{
++    pEnd->fEnd = EvPilotEnd(pFielder, pEnd->end, &pEnd->parts);
++    pEnd->fEv = EvInterception(pEnd->fKeep, 1.0f, pEnd->fEnd, EvRisk(pFielder, pEnd->end.v3Spot));
++}
++
++// Tackles on his way lower the chance to reach the end.
++static void LimitDribbleChipKeep(cFielder* pFielder, float fChance, DribbleChipEnd* pEnd)
++{
++    if (fChance < pEnd->fKeep)
++    {
++        pEnd->fKeep = fChance;
++        ValueDribbleChipEndAgain(pFielder, pEnd);
++    }
++}
++
++static void ValueDribbleChipEnd(cFielder* pFielder, const nlVector3& v3Spot, float fHave, float fAct, float fSpeed,
++    unsigned short aMove, float fCharge, float fReactFrom, cFielder* const* apKnock, int nKnock, DribbleChipEnd* pEnd)
++{
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    cTeam* pOtherTeam = pFielder->m_pTeam->GetOtherTeam();
++    Goalie* pGoalie = pOtherTeam->GetGoalie();
++    const nlVector3& v3Net = pOtherTeam->m_pNet->m_v3NetLocation;
++    nlVector3 v3Point;
++    nlVec3Set(v3Point, v3Spot.x, v3Spot.y, 0.0f);
++    pEnd->fLane = 99.0f;
++    pEnd->pLane = NULL;
++    pEnd->fKeep = 1.0f;
++    for (int i = 0; i < 5; i++)
++    {
++        cFielder* pOpponent = i < 4 ? pOtherTeam->GetFielder(i) : NULL;
++        if ((i < 4 && (pOpponent == NULL || !pOpponent->mbTangible)) || (i == 4 && pGoalie == NULL))
++        {
++            continue;
++        }
++        bool bKnocked = false;
++        for (int k = 0; k < nKnock; k++)
++        {
++            bKnocked = bKnocked || apKnock[k] == pOpponent;
++        }
++        if (bKnocked)
++        {
++            continue;
++        }
++        float fArrive;
++        float fChance;
++        if (pOpponent == NULL)
++        {
++            if (GetCarrierDistance(v3Point, v3Net) >= gfPassThreatNetRange)
++            {
++                continue;
++            }
++            float fGap = GetCarrierDistance(v3Point, pGoalie->m_DetChar.m_v3Position)
++                - pGoalie->m_pAvoidableObject->GetRadius() - sPassBallWidth - sGoalieInterceptReach;
++            fArrive = (fGap > 0.0f ? fGap : 0.0f) / sGoalieInterceptSpeed;
++            fChance = EvArrivalChance(fAct, fArrive, fArrive + sEvGoalieWindow);
++        }
++        else
++        {
++            OpponentArrival arrival = GetOpponentArrival(sPassBallWidth, pOpponent, v3Point, v3Zero, OPPONENT_REACH_BALL,
++                fAct, fReactFrom);
++            fArrive = arrival.fFast;
++            fChance = EvChance(arrival, fAct);
++        }
++        pEnd->fKeep = fChance < pEnd->fKeep ? fChance : pEnd->fKeep;
++        if (fArrive - fHave < pEnd->fLane)
++        {
++            pEnd->fLane = fArrive - fHave;
++            pEnd->pLane = pOpponent != NULL ? (cPlayer*)pOpponent : (cPlayer*)pGoalie;
++        }
++    }
++    float fHit = pEnd->fLane < 90.0f ? fHave + pEnd->fLane : 99.0f;
++    float fDekeBack = IsCarrierDekeReady(pFielder) ? 0.0f : pFielder->mtPostDekeTimer.GetSeconds();
++    float fAnswers = 0.0f;
++    if (pEnd->pLane != NULL && fHit < 90.0f)
++    {
++        PilotThreat threat;
++        threat.pOpponent = pEnd->pLane->m_eClassType == FIELDER ? (cFielder*)pEnd->pLane : NULL;
++        threat.pItem = NULL;
++        threat.fContact = fHit;
++        threat.bUnderWay = false;
++        threat.bHoming = false;
++        threat.bShelled = false;
++        threat.bGoalie = threat.pOpponent == NULL;
++        threat.szWhat[0] = '\0';
++        float fLead;
++        float fDeke = GetPilotDekeAnswer(pFielder, threat, fCharge, &fLead);
++        if (fDeke > 0.0f && fHit - fTick > fLead && fDekeBack <= fHit - fLead)
++        {
++            fAnswers = fDeke;
++        }
++    }
++    PilotEnd& end = pEnd->end;
++    end.v3Spot = v3Point;
++    end.fArrive = fAct;
++    end.aFacing = aMove;
++    end.fAnswers = fAnswers;
++    end.fGoalie = 99.0f;
++    end.fSpeed = fSpeed;
++    end.aMove = aMove;
++    end.fCharge = fCharge;
++    end.fFree = fHit < 90.0f ? (fHit > fAct ? fHit - fAct : 0.0f) : 99.0f;
++    end.fDekeBack = fDekeBack;
++    end.fHit = fHit < 90.0f ? fHit - fAct : 99.0f;
++    end.fTeleportGate = -1.0f;
++    end.bStart = true;
++    end.start = GetDribbleEndStart(aMove, fSpeed, fReactFrom, fAct);
++    end.start.nIgnore = nKnock < 4 ? nKnock : 4;
++    for (int k = 0; k < end.start.nIgnore; k++)
++    {
++        end.start.apIgnore[k] = apKnock[k];
++        end.start.afIgnoreUntil[k] = 99.0f;
++    }
++    end.run.bJudged = false;
++    end.run.bRun = false;
++    ValueDribbleChipEndAgain(pFielder, pEnd);
++}
++
++// A lunge's value: its end, less the foul, plus the time it gains over the run.
++struct DribbleChipLungeValue
++{
++    PilotChaseLunge lunge;
++    DribbleChipEnd end;
++    float fFoul;
++    float fEarly;
++    float fEv;
++};
++
++static void ValueDribbleChipLunge(cFielder* pFielder, float fRunPickup, float fChargeNow, float fReactFrom,
++    DribbleChipLungeValue* pValue)
++{
++    const PilotChaseLunge& lunge = pValue->lunge;
++    ValueDribbleChipEnd(pFielder, lunge.v3End, lunge.fMeet, lunge.fEnd, lunge.fEndSpeed, lunge.aMove,
++        GetPilotChargeAfter(fChargeNow, lunge.fEnd), fReactFrom, lunge.aim.apKnock, lunge.aim.nKnock, &pValue->end);
++    pValue->fFoul = EvSlideFoul(pFielder, lunge.aim.nKnock, lunge.aim.v3Meet);
++    pValue->fEarly = sEvChipLungeEarly * (fRunPickup > lunge.fMeet ? fRunPickup - lunge.fMeet : 0.0f);
++    pValue->fEv = pValue->end.fEv - pValue->fFoul + pValue->fEarly;
++}
++
++// Describes the next actions at an end for the logs.
++static void DescribeDribbleChipEnd(const DribbleChipEnd& end, char* szText, int nSize)
++{
++    char szNext[200];
++    DescribePilotNext(end.parts.next, szNext, sizeof(szNext));
++    char szRun[200];
++    if (end.parts.bRun)
++    {
++        const PilotEndRun& run = end.end.run;
++        float fRunFree = run.fHit < 90.0f ? run.fHit - end.end.fArrive : 9.0f;
++        snprintf(szRun, sizeof(szRun), "dribbles on: heading %.0f to (%.1f, %.1f) by %.2f s (its first hit %.2f s "
++            "after he can act; position %.3f, open %.3f, lose %.2f)", GetCarrierDegrees(run.aHeading), run.v3End.x,
++            run.v3End.y, run.fEndTime, fRunFree < 9.0f ? fRunFree : 9.0f, end.parts.fPosition, end.parts.fOpen,
++            end.parts.fLose);
++    }
++    else
++    {
++        snprintf(szRun, sizeof(szRun), "lag %.2f s", end.parts.fLag);
++    }
++    snprintf(szText, nSize, "its end %+.3f kept %.2f (the first there %.2f s after he has it): then %s, at "
++        "%.1f/s there (%s)", end.fEnd, end.fKeep, end.fLane < 9.0f ? end.fLane : 9.0f, szNext, end.end.fSpeed, szRun);
++}
++
++static void DescribeDribbleChipLunge(const DribbleChipLungeValue& value, char* szText, int nSize)
++{
++    const PilotChaseLunge& lunge = value.lunge;
++    char szKnock[120];
++    int nKnock = 0;
++    szKnock[0] = '\0';
++    for (int i = 0; i < lunge.aim.nKnock && nKnock < (int)sizeof(szKnock); i++)
++    {
++        nKnock += snprintf(szKnock + nKnock, sizeof(szKnock) - nKnock, "%s%s", i > 0 ? ", " : "",
++            GetCarrierLabel(lunge.aim.apKnock[i]));
++    }
++    char szEnd[420];
++    DescribeDribbleChipEnd(value.end, szEnd, sizeof(szEnd));
++    snprintf(szText, nSize, "the lunge from %.2f s: the slide has the ball in %.2f s at (%.1f, %.1f), he can act at "
++        "(%.1f, %.1f) in %.2f s%s%s, %s %s; EV %+.3f (its end %+.3f: %s; foul %.3f, early %+.3f)", lunge.fStart,
++        lunge.fMeet, lunge.aim.v3Meet.x, lunge.aim.v3Meet.y, lunge.v3End.x, lunge.v3End.y, lunge.fEnd,
++        lunge.aim.nKnock > 0 ? ", knocks over " : "", szKnock,
++        value.end.pLane != NULL ? GetCarrierLabel(value.end.pLane) : "nobody",
++        value.end.pLane != NULL ? (value.end.fLane >= lunge.fEnd - lunge.fMeet ? "there after it" : "there before it") : "near",
++        value.fEv,
++        value.end.fEv, szEnd, value.fFoul, value.fEarly);
++}
++
++// The running pass's charge at the kick, by his speed.
++static float GetDribbleChipChargeGain(cFielder* pFielder)
++{
++    return gbUseTurboCharging ? Interpolate(gRunningPassLowSpeedCharge, gRunningPassHighSpeedCharge,
++                                    InterpolateRangeClamped(0.0f, 1.0f, 0.5f, 1.0f, pFielder->GetTweaks()->fMovementSpeed))
++                              : 0.0f;
++}
++
++// One chip candidate: its direction, timing, pickup, lunge and EV.
++struct DribbleChipPlan
++{
++    int nFrame;
++    bool bFound;
++    bool bWall;
++    bool bBack;
++    unsigned short aChip;
++    int nAimTicks;
++    // The ticks of his start animation when standing with the ball.
++    int nStartTicks;
++    float fKick;
++    float fTurboEnd;
++    float fTurboSpeed;
++    float fBounce;
++    nlVector3 v3Bounce;
++    float fPickup;
++    nlVector3 v3Pickup;
++    float fGain;
++    float fChargeChip;
++    float fChargeDribble;
++    DribbleChipEnd run;
++    // The first hit on his path before he has the ball (from now; who).
++    float fPathHit;
++    cFielder* pPathHit;
++    bool bLungeFound;
++    DribbleChipLungeValue lunge;
++    bool bLunge;
++    float fEv;
++    char szWhy[1400];
++};
++static DribbleChipPlan sDribbleChipPlan[2] = { { -1 }, { -1 } };
++// Why no chip is possible.
++static char sszDribbleChipNot[2][900];
++// The frame of the last chip whose aim failed (sDribbleChipRetryTime).
++static int snDribbleChipAimFailed[2] = { -1000, -1000 };
++
++// The ticks his start animation needs to turn him toward the chip when he
++// stands with the ball (0: none).
++extern float gStartAnimPlaybackSpeed;
++extern float gStartTerrainSpeedBoost;
++static int GetDribbleChipStartTicks(cFielder* pFielder, unsigned short aChip, bool* pbStanding)
++{
++    int nAnim = pFielder->GetCurrentAnimID();
++    *pbStanding = !((nAnim >= 0x14 && nAnim <= 0x16) || (nAnim >= 9 && nAnim <= 11));
++    if (!*pbStanding)
++    {
++        return 0;
++    }
++    PlayerTweaks* pTweaks = pFielder->GetTweaks();
++    int nQuarter = (((int)(unsigned short)(aChip - pFielder->m_DetChar.m_aActualFacingDirection) + 0x2000) >> 14) & 3;
++    float fShare = InterpolateRangeClamped(0.96f, 0.6f, 0.0f, 0.5f, pTweaks->fMovementSpeed);
++    if (nQuarter == 0 || pFielder->m_DetChar.m_fActualSpeed >= fShare * pTweaks->GetRunningSpeed())
++    {
++        return 0;
++    }
++    static const int sanStartAnims[4] = { 17, 17, 18, 16 };
++    cSAnim* pAnim = pFielder->m_pAnimInventory->GetAnim(sanStartAnims[nQuarter]);
++    if (pAnim == NULL)
++    {
++        return 0;
++    }
++    float fPlayback = gStartAnimPlaybackSpeed
++        + InterpolateRangeClamped(0.0f, gStartTerrainSpeedBoost, 0.33f, 0.75f, g_pGame->mpTerrain->GetSpeedFactor());
++    fPlayback = fPlayback > 0.01f ? fPlayback : 1.0f;
++    float fTime = (pAnim->GetDuration() - 0.5f * pFielder->m_pAnimInventory->GetBlendTime(0x17)) / fPlayback;
++    int nTicks = (int)(fTime / FixedUpdateTask::GetPhysicsUpdateTick() + 0.5f);
++    return nTicks > 1 ? nTicks : 1;
++}
++
++// His path and the ball's for a chip toward aChip: the aim, the chip, the
++// running pass and the chase. False when he cannot aim in time or get the ball back.
++static bool BuildDribbleChipPath(cFielder* pFielder, unsigned short aChip, DribblePath* pPath, DribbleChipBall* pBall,
++    DribbleChipPlan* pPlan, PilotChaseRun* pRun, PilotChaseLunge* pLunge, const char** ppWhyNot)
++{
++    static char sszWhy[2][120];
++    char* szWhy = sszWhy[pFielder->m_pTeam->m_nSide & 1];
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    PlayerTweaks* pTweaks = pFielder->GetTweaks();
++    bool bRunning = pFielder->m_DetChar.m_eMovementState == MOVEMENT_RUNNING;
++    bool bStanding;
++    int nStartAnim = GetDribbleChipStartTicks(pFielder, aChip, &bStanding);
++    bool bRunTurn = bRunning && !bStanding;
++    float fBallSeek = bRunTurn ? pFielder->m_DetChar.m_fDirectionSeekSpeed : GetRunWBTurnSpeed(pTweaks);
++    float fBallFalloff = bRunTurn ? pFielder->m_DetChar.m_fDirectionSeekFalloff : GetRunWBTurnFalloff(pTweaks);
++    float fBallAccel = bRunTurn ? pFielder->m_DetChar.m_fAccel : GetRunWBAccel(pTweaks);
++    float fBallDecel = bRunTurn ? pFielder->m_DetChar.m_fDecel : GetRunWBDecel(pTweaks);
++    float fRunWB = pFielder->GetRunningSpeed();
++    float fTurboWB = GetTurboWBSpeed(pTweaks);
++    float fRunSeek = GetRunTurnSpeed(pTweaks);
++    float fRunFalloff = GetRunTurnFalloff(pTweaks);
++    float fBoost = InterpolateRangeClamped(gRunningPassShortHoldSpeedBoost, gRunningPassLongHoldSpeedBoost, 0.2f,
++        gRunningPassMaxHoldDuration, (float)sDribbleChipHoldTicks * fTick);
++    float fUp = InterpolateRangeClamped(gRunningPassShortHoldVerticalSpeed, gRunningPassLongHoldVerticalSpeed,
++        gRunningPassShortHoldSpeedBoost, gRunningPassLongHoldSpeedBoost, fBoost);
++    cSAnim* pAnim = pFielder->m_pAnimInventory->GetAnim(0x25);
++    float fAction = pAnim != NULL ? pAnim->GetDuration() - 0.5f * pFielder->m_pAnimInventory->GetBlendTime(4) : 0.27f;
++    int nAction = (int)(fAction / fTick + 0.5f);
++    nAction += sDribbleChipActionLateTicks;
++    nAction = nAction > sDribbleChipKickTicks + 1 ? nAction : sDribbleChipKickTicks + 1;
++    int nLead = (int)(sDribbleChipSteerLead / fTick + 0.5f);
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    float fCos;
++    float fSin;
++    nlSinCos(&fSin, &fCos, pFielder->m_DetChar.m_aActualFacingDirection);
++    float fAhead = (g_pBall->m_v3Position.x - v3Position.x) * fCos + (g_pBall->m_v3Position.y - v3Position.y) * fSin;
++    float fHeight = g_pBall->m_v3Position.z > sDribbleChipBallRadius ? g_pBall->m_v3Position.z : sDribbleChipBallRadius;
++    float fX = v3Position.x;
++    float fY = v3Position.y;
++    float fSpeed = pFielder->m_DetChar.m_fActualSpeed;
++    unsigned short aMove = pFielder->m_DetChar.m_aActualFacingDirection;
++    int nTurn = (s16)(unsigned short)(aChip - aMove);
++    nTurn = nTurn < 0 ? -nTurn : nTurn;
++    int nMaxAim = sDribbleChipMaxAimTicks;
++    int nHardStop = 0;
++    int nHardTurn = 0;
++    float fStopSpeed = fSpeed;
++    pPlan->nStartTicks = nStartAnim;
++    if (nStartAnim > 0)
++    {
++        nHardTurn = nStartAnim;
++        nMaxAim += nStartAnim;
++    }
++    else if (bRunning && nTurn >= (int)sHardStopTurn && fSpeed > sHardStopSpeedShare * pTweaks->GetRunningSpeed())
++    {
++        float fStop;
++        float fTurnTime;
++        GetDribbleHardStop(pFielder, &fStop, &fTurnTime);
++        nHardStop = (int)(fStop / fTick + 0.5f);
++        nHardTurn = (int)(fTurnTime / fTick + 0.5f);
++        nMaxAim += nHardStop + nHardTurn;
++    }
++    float fWidth = GetCarrierWidth(pFielder);
++    float fStartRoom = GetPilotWallRoom(fX, fY) - sDribbleWallStart;
++    float fMinRoom = fWidth < fStartRoom ? fWidth : fStartRoom;
++    int nStart = -1;
++    int nKick = -1;
++    int nEnd = -1;
++    DribbleChipFlight flight;
++    nlVec3Set(flight.v3Position, fX, fY, fHeight);
++    nlVec3Set(flight.v3Velocity, 0.0f, 0.0f, 0.0f);
++    flight.bRolling = false;
++    flight.nBounces = 0;
++    flight.nWalls = 0;
++    pPlan->fBounce = 99.0f;
++    nlVec3Set(pPlan->v3Bounce, 0.0f, 0.0f, 0.0f);
++    pPlan->fTurboSpeed = 0.0f;
++    pPath->nWall = -1;
++    pPath->fMaxSpeed = fSpeed;
++    pPath->afX[0] = fX;
++    pPath->afY[0] = fY;
++    pBall->afX[0] = g_pBall->m_v3Position.x;
++    pBall->afY[0] = g_pBall->m_v3Position.y;
++    pBall->afZ[0] = fHeight;
++    pBall->afSpeed[0] = fSpeed;
++    pBall->aaMove[0] = aMove;
++    nlSinCos(&fSin, &fCos, aMove);
++    for (int n = 0; n < DRIBBLE_PATH_POINTS - 1; n++)
++    {
++        unsigned short aSteer = aMove;
++        float fSeek = fBallSeek;
++        float fFalloff = fBallFalloff;
++        if (nStart < 0 && n < nHardStop + nHardTurn)
++        {
++            fSpeed = n < nHardStop ? fStopSpeed * (1.0f - (float)(n + 1) / (float)nHardStop) : 0.0f;
++            if (n == nHardStop + nHardTurn - 1)
++            {
++                aMove = aChip;
++                nlSinCos(&fSin, &fCos, aMove);
++            }
++        }
++        else if (nStart < 0)
++        {
++            int nOff = (s16)(unsigned short)(aChip - aMove);
++            if ((nOff < 0 ? -nOff : nOff) <= (int)sDribbleChipAimTolerance)
++            {
++                nStart = n;
++                nKick = n + sDribbleChipKickTicks;
++                nEnd = n + nAction;
++                fSpeed = pFielder->GetSpeedPowerupAdjusted(fSpeed > fTurboWB ? fSpeed : fTurboWB);
++            }
++            else if (n >= nMaxAim)
++            {
++                snprintf(szWhy, sizeof(sszWhy[0]), "does not face it in %d ticks (%.0f degrees off)", nMaxAim,
++                    GetCarrierDegrees((unsigned short)(nOff < 0 ? -nOff : nOff)));
++                *ppWhyNot = szWhy;
++                return false;
++            }
++            else
++            {
++                aSteer = aChip;
++                fSpeed = SeekSpeed(fSpeed, fRunWB, fBallAccel, fBallDecel, fTick);
++            }
++        }
++        if (nStart >= 0 && n == nKick)
++        {
++            float fBall = fSpeed + fBoost > gRunningPassMinSpeed ? fSpeed + fBoost : gRunningPassMinSpeed;
++            nlVec3Set(flight.v3Position, fX + fAhead * fCos, fY + fAhead * fSin, fHeight);
++            nlVec3Set(flight.v3Velocity, fBall * fCos, fBall * fSin, fUp);
++            flight.bRolling = false;
++            flight.nBounces = 0;
++            flight.nWalls = 0;
++        }
++        if (nStart >= 0 && n >= nKick)
++        {
++            DribbleChipFlight ahead = flight;
++            for (int k = 0; k < nLead; k++)
++            {
++                bool bBounced;
++                StepDribbleChipBall(&ahead, fTick, &bBounced);
++            }
++            float fToX = ahead.v3Position.x - fX;
++            float fToY = ahead.v3Position.y - fY;
++            aSteer = fToX * fToX + fToY * fToY > 0.0025f ? nlATan2Angle(fToY, fToX) : aMove;
++            fSeek = fRunSeek;
++            fFalloff = fRunFalloff;
++        }
++        if (nStart < 0 || n >= nKick)
++        {
++            unsigned short aNext = SeekDirection(aMove, aSteer, fSeek, fFalloff, fTick);
++            if (aNext != aMove)
++            {
++                nlSinCos(&fSin, &fCos, aNext);
++            }
++            aMove = aNext;
++        }
++        pPath->fMaxSpeed = fSpeed > pPath->fMaxSpeed ? fSpeed : pPath->fMaxSpeed;
++        float fNextX = fX + fTick * fSpeed * fCos;
++        float fNextY = fY + fTick * fSpeed * fSin;
++        float fRoom = GetPilotWallRoom(fNextX, fNextY);
++        if (fRoom < fMinRoom)
++        {
++            float fNormalX;
++            float fNormalY;
++            GetPilotWallNormal(fNextX, fNextY, &fNormalX, &fNormalY);
++            fNextX += (fMinRoom - fRoom) * fNormalX;
++            fNextY += (fMinRoom - fRoom) * fNormalY;
++            float fMoved = nlSqrt((fNextX - fX) * (fNextX - fX) + (fNextY - fY) * (fNextY - fY), true) / fTick;
++            if (fMoved < sDribbleWallSlide * fSpeed)
++            {
++                snprintf(szWhy, sizeof(sszWhy[0]), "runs into the wall at (%.1f, %.1f) in %.2f s", fNextX, fNextY,
++                    (float)(n + 1) * fTick);
++                *ppWhyNot = szWhy;
++                return false;
++            }
++            if (nKick < 0 || n < nKick)
++            {
++                snprintf(szWhy, sizeof(sszWhy[0]), "touches the wall at (%.1f, %.1f) before the kick (%.2f s)", fNextX,
++                    fNextY, (float)(n + 1) * fTick);
++                *ppWhyNot = szWhy;
++                return false;
++            }
++            fSpeed = fMoved < fSpeed ? fMoved : fSpeed;
++        }
++        fX = fNextX;
++        fY = fNextY;
++        pPath->afX[n + 1] = fX;
++        pPath->afY[n + 1] = fY;
++        pBall->aaMove[n + 1] = aMove;
++        if (nKick >= 0 && n >= nKick)
++        {
++            bool bBounced;
++            StepDribbleChipBall(&flight, fTick, &bBounced);
++            if (bBounced && pPlan->fBounce >= 99.0f)
++            {
++                pPlan->fBounce = (float)(n + 1) * fTick;
++                pPlan->v3Bounce = flight.v3Position;
++            }
++            pBall->afX[n + 1] = flight.v3Position.x;
++            pBall->afY[n + 1] = flight.v3Position.y;
++            pBall->afZ[n + 1] = flight.v3Position.z;
++            pBall->afSpeed[n + 1] = nlSqrt(flight.v3Velocity.GetLengthSq3D(), true);
++        }
++        else
++        {
++            pBall->afX[n + 1] = fX + fAhead * fCos;
++            pBall->afY[n + 1] = fY + fAhead * fSin;
++            pBall->afZ[n + 1] = fHeight;
++            pBall->afSpeed[n + 1] = fSpeed;
++        }
++        if (nEnd >= 0 && n + 1 == nEnd)
++        {
++            break;
++        }
++    }
++    if (nEnd < 0)
++    {
++        *ppWhyNot = "no chip on the path";
++        return false;
++    }
++    pPlan->fTurboSpeed = fSpeed;
++    pPlan->nAimTicks = nStart;
++    pPlan->fKick = (float)nKick * fTick;
++    pPlan->fTurboEnd = (float)nEnd * fTick;
++    PilotChaseStart start;
++    nlVec3Set(start.v3Position, fX, fY, 0.0f);
++    start.fSpeed = fSpeed;
++    start.aMove = aMove;
++    start.fFrom = (float)nEnd * fTick;
++    float fPassed = (float)(nEnd - nKick) * fTick;
++    start.fNoPickup = sDribbleChipNoPickupTime > fPassed ? sDribbleChipNoPickupTime - fPassed : 0.0f;
++    start.fBallNoPickup = 0.0f;
++    start.ball = flight;
++    start.nLungeStarts = DRIBBLE_PATH_POINTS;
++    start.fMaxTime = sDribbleChipMaxPickup;
++    ChasePilotBall(pFielder, start, pRun, pLunge, pPath, pBall, nEnd);
++    if (!pRun->bFound)
++    {
++        *ppWhyNot = pRun->pWhyNot != NULL ? pRun->pWhyNot : "no pickup";
++        return false;
++    }
++    pPlan->fPickup = pRun->fTime;
++    pPlan->v3Pickup = pRun->v3Spot;
++    return true;
++}
++
++// Judges one chip candidate; false when it is not possible.
++static bool JudgeDribbleChip(const PilotSituation& s, unsigned short aChip, DribbleChipPlan* pPlan)
++{
++    static DribblePath sPath;
++    static DribbleChipBall sBall;
++    cFielder* pFielder = s.pFielder;
++    const DribbleView& view = *s.pView;
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    pPlan->bFound = false;
++    pPlan->bWall = false;
++    pPlan->bBack = false;
++    pPlan->bLungeFound = false;
++    pPlan->bLunge = false;
++    pPlan->aChip = aChip;
++    pPlan->szWhy[0] = '\0';
++    pPlan->fEv = -99.0f;
++    const char* pWhyNot = NULL;
++    PilotChaseRun run;
++    if (!BuildDribbleChipPath(pFielder, aChip, &sPath, &sBall, pPlan, &run, &pPlan->lunge.lunge, &pWhyNot))
++    {
++        snprintf(pPlan->szWhy, sizeof(pPlan->szWhy), "%s", pWhyNot);
++        return false;
++    }
++    snDribblePaths++;
++    float fEndSign = pFielder->m_pTeam->GetOtherNet()->m_v3NetLocation.x > 0.0f ? 1.0f : -1.0f;
++    float fToEnd = fabsf(cField::GetGoalLineX(1U)) - fEndSign * pPlan->v3Pickup.x;
++    if (fToEnd < sDribbleChipEndRoom)
++    {
++        snprintf(pPlan->szWhy, sizeof(pPlan->szWhy), "picked up %.1f in front of the end wall (needs %.1f)", fToEnd,
++            sDribbleChipEndRoom);
++        return false;
++    }
++    int nKick = (int)(pPlan->fKick / fTick + 0.5f);
++    int nTaken = (int)(pPlan->fPickup / fTick + 0.5f);
++    nTaken = nTaken < sPath.nPoints ? nTaken : sPath.nPoints - 1;
++    float fOwnEndX = fabsf(cField::GetGoalLineX(1U));
++    if (fOwnEndX + fEndSign * pPlan->v3Pickup.x < sDribbleChipOwnEnd)
++    {
++        for (int n = nKick; n <= nTaken; n++)
++        {
++            if (fOwnEndX + fEndSign * sBall.afX[n] < sDribbleChipOwnEnd && fabsf(sBall.afY[n]) < sDribbleChipOwnGoalY)
++            {
++                snprintf(pPlan->szWhy, sizeof(pPlan->szWhy), "toward his own goal (the ball at (%.1f, %.1f) in %.2f s)",
++                    sBall.afX[n], sBall.afY[n], (float)n * fTick);
++                return false;
++            }
++        }
++    }
++    float fBallRadius = g_pBall->GetScaledContactRadius(1.0f);
++    for (int i = 0; i < 4; i++)
++    {
++        cFielder* pMate = pFielder->m_pTeam->GetFielder(i);
++        if (pMate == NULL || pMate == pFielder || !pMate->mbTangible)
++        {
++            continue;
++        }
++        float fReachZ = pMate->GetAirInterceptHeight(AIR_INTERCEPT_GROUND) + fBallRadius;
++        float fBody = GetCarrierWidth(pMate);
++        for (int n = nKick; n <= nTaken; n++)
++        {
++            float fAt = (float)n * fTick;
++            float fDX = sBall.afX[n] - (pMate->m_DetChar.m_v3Position.x + fAt * pMate->m_DetChar.m_v3Velocity.x);
++            float fDY = sBall.afY[n] - (pMate->m_DetChar.m_v3Position.y + fAt * pMate->m_DetChar.m_v3Velocity.y);
++            if (sBall.afZ[n] <= fReachZ && fDX * fDX + fDY * fDY <= (fBallRadius + fBody) * (fBallRadius + fBody))
++            {
++                snprintf(pPlan->szWhy, sizeof(pPlan->szWhy), "%s in the ball's way in %.2f s", GetCarrierLabel(pMate),
++                    fAt);
++                return false;
++            }
++        }
++    }
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    float fWidth = GetCarrierWidth(pFielder);
++    for (int i = 0; i < 25; i++)
++    {
++        CarrierItem item;
++        if (!GetCarrierItem(pFielder, i, &item))
++        {
++            continue;
++        }
++        float fTime = GetSpotItemContact(pFielder, item, v3Position, sPath.v3EndVelocity, 0.0f, &sPath);
++        if (fTime <= pPlan->fPickup)
++        {
++            snprintf(pPlan->szWhy, sizeof(pPlan->szWhy), "a %s on his way in %.2f s", GetCarrierItemName(item.pItem),
++                fTime);
++            return false;
++        }
++    }
++    Goalie* pGoalie = pFielder->m_pTeam->GetOtherTeam()->GetGoalie();
++    float fGoalieReach = sDribbleGoalieReach + fWidth;
++    for (int n = 0; n <= nTaken && pGoalie != NULL; n++)
++    {
++        float fDX = sPath.afX[n] - pGoalie->m_DetChar.m_v3Position.x;
++        float fDY = sPath.afY[n] - pGoalie->m_DetChar.m_v3Position.y;
++        if (fDX * fDX + fDY * fDY < fGoalieReach * fGoalieReach)
++        {
++            snprintf(pPlan->szWhy, sizeof(pPlan->szWhy), "the goalie on his way in %.2f s", (float)n * fTick);
++            return false;
++        }
++    }
++    float fChipCharge = CapBallCharge(s.fCharge + GetDribbleChipChargeGain(pFielder));
++    pPlan->fChargeChip = GetPilotChargeAfter(fChipCharge, pPlan->fPickup);
++    pPlan->fChargeDribble = GetPilotChargeAfter(s.fCharge, pPlan->fPickup);
++    ValueDribbleChipEnd(pFielder, run.v3Spot, run.fTime, run.fTime, run.fSpeed, run.aMove, pPlan->fChargeChip,
++        0.0f, NULL, 0, &pPlan->run);
++    pPlan->fPathHit = 99.0f;
++    pPlan->pPathHit = NULL;
++    bool bLunge = pPlan->lunge.lunge.bFound;
++    float fRunFree = 1.0f;
++    float fLungeFree = 1.0f;
++    cTeam* pOtherTeam = pFielder->m_pTeam->GetOtherTeam();
++    for (int i = 0; i < 4; i++)
++    {
++        cFielder* pOpponent = pOtherTeam->GetFielder(i);
++        if (pOpponent == NULL || !pOpponent->mbTangible)
++        {
++            continue;
++        }
++        OpponentArrival arrival = GetOpponentArrival(fWidth, pOpponent, v3Position, sPath.v3EndVelocity,
++            OPPONENT_REACH_FIELDER, run.fTime, sReactCarrier, &sPath);
++        if (arrival.fFast < pPlan->fPathHit)
++        {
++            pPlan->fPathHit = arrival.fFast;
++            pPlan->pPathHit = pOpponent;
++        }
++        float fChance = EvChance(arrival, run.fTime);
++        fRunFree = fChance < fRunFree ? fChance : fRunFree;
++        fChance = bLunge ? EvChance(arrival, pPlan->lunge.lunge.fStart) : 1.0f;
++        fLungeFree = fChance < fLungeFree ? fChance : fLungeFree;
++    }
++    LimitDribbleChipKeep(pFielder, fRunFree, &pPlan->run);
++    pPlan->bLungeFound = bLunge;
++    if (pPlan->bLungeFound)
++    {
++        ValueDribbleChipLunge(pFielder, run.fTime, fChipCharge, 0.0f, &pPlan->lunge);
++        if (fLungeFree < 1.0f)
++        {
++            DribbleChipLungeValue& lunge = pPlan->lunge;
++            LimitDribbleChipKeep(pFielder, fLungeFree, &lunge.end);
++            lunge.fEv = lunge.end.fEv - lunge.fFoul + lunge.fEarly;
++        }
++    }
++    pPlan->bLunge = pPlan->bLungeFound && pPlan->lunge.fEv > pPlan->run.fEv + sEvSwitchMargin;
++    pPlan->fEv = pPlan->bLunge ? pPlan->lunge.fEv - pPlan->lunge.fEarly : pPlan->run.fEv;
++    pPlan->bWall = run.nWalls > 0;
++    const nlVector3& v3Net = pFielder->m_pTeam->GetOtherNet()->m_v3NetLocation;
++    int nBack = (s16)(unsigned short)(nlATan2Angle(v3Net.y - run.v3Spot.y, v3Net.x - run.v3Spot.x) - run.aMove);
++    pPlan->bBack = pPlan->bWall && (nBack < 0 ? -nBack : nBack) >= 0x4000;
++    pPlan->fGain = GetDribbleProgress(view.goal, v3Position, run.v3Spot.x, run.v3Spot.y) - view.current.fProgress;
++    pPlan->bFound = true;
++    return true;
++}
++
++// Describes a chip candidate for the logs.
++static void DescribeDribbleChip(const DribbleChipPlan& plan, char* szText, int nSize)
++{
++    char szAim[96];
++    szAim[0] = '\0';
++    if (plan.nAimTicks > 0)
++    {
++        int nLength = snprintf(szAim, sizeof(szAim), ", after %d ticks of aiming", plan.nAimTicks);
++        if (plan.nStartTicks > 0)
++        {
++            snprintf(szAim + nLength, sizeof(szAim) - nLength, " (%d of them his start animation)", plan.nStartTicks);
++        }
++    }
++    char szBounce[64];
++    snprintf(szBounce, sizeof(szBounce), plan.fBounce < 90.0f ? "%.2f s at (%.1f, %.1f)" : "none", plan.fBounce,
++        plan.v3Bounce.x, plan.v3Bounce.y);
++    char szEnd[420];
++    DescribeDribbleChipEnd(plan.run, szEnd, sizeof(szEnd));
++    int nLength = snprintf(szText, nSize, "%s %.0f%s, %s: picks it up in %.2f s at (%.1f, %.1f), %.1f farther than the "
++        "Dribble's way (the kick %.2f s, the first bounce %s, the turbo to %.2f s, %.1f/s then); the pickup %+.2f s "
++        "before %s, the first hit on his way %.2f s (%s); EV run %+.3f: %s; charge %.1f -> %.1f at the pickup "
++        "(dribbling %.1f)",
++        plan.bBack ? "back off the wall" : plan.bWall ? "off the wall" : "straight", GetCarrierDegrees(plan.aChip), szAim,
++        plan.bLunge ? "lunges" : "runs", plan.fPickup, plan.v3Pickup.x, plan.v3Pickup.y, plan.fGain, plan.fKick, szBounce,
++        plan.fTurboEnd, plan.fTurboSpeed, plan.run.fLane < 90.0f ? plan.run.fLane : 9.0f,
++        plan.run.pLane != NULL ? GetCarrierLabel(plan.run.pLane) : "nobody near",
++        plan.fPathHit < 9.0f ? plan.fPathHit : 9.0f, plan.pPathHit != NULL ? GetCarrierLabel(plan.pPathHit) : "none",
++        plan.run.fEv, szEnd, GetBallChargeValue(g_pBall, 0), plan.fChargeChip, plan.fChargeDribble);
++    if (plan.bLungeFound && nLength < nSize)
++    {
++        char szLunge[800];
++        DescribeDribbleChipLunge(plan.lunge, szLunge, sizeof(szLunge));
++        snprintf(szText + nLength, nSize - nLength, "; %s", szLunge);
++    }
++}
++
++class PilotDribbleChipEvaluator : public PilotEvaluator
++{
++public:
++    virtual int GetAction() const { return PILOT_ACTION_CHIP; }
++    virtual const char* GetName() const { return "Chip"; }
++
++    virtual bool IsPossible(const PilotSituation& s, const char** ppWhyNot)
++    {
++        cFielder* pFielder = s.pFielder;
++        if (s.pView == NULL || s.pView->nFrame < 0 || pFielder->m_pBall == NULL
++            || pFielder->m_eActionState != ACTION_RUNNING_WB)
++        {
++            *ppWhyNot = "~not running with the ball";
++            return false;
++        }
++        int nAnim = pFielder->GetCurrentAnimID();
++        if ((nAnim >= 16 && nAnim <= 18) || (nAnim >= 23 && nAnim <= 26))
++        {
++            *ppWhyNot = "~in a start, stop or hard stop animation";
++            return false;
++        }
++        if (IsConcurrentStateActive(pFielder->m_pAIContext->mScriptMachine, FIELDER_DESIRE_MUSHROOM))
++        {
++            *ppWhyNot = "~a mushroom";
++            return false;
++        }
++        int nFailed = s.nFrame - snDribbleChipAimFailed[pFielder->m_pTeam->m_nSide & 1];
++        if (nFailed >= 0 && GetCarrierSeconds(nFailed) < sDribbleChipRetryTime)
++        {
++            *ppWhyNot = "~a chip's aim failed just before";
++            return false;
++        }
++        return true;
++    }
++
++    virtual void Evaluate(const PilotSituation& s, PilotOption* pOption)
++    {
++        DribbleChipPlan& plan = sDribbleChipPlan[s.pFielder->m_pTeam->m_nSide & 1];
++        int nSince = s.nFrame - plan.nFrame;
++        if (plan.nFrame < 0 || nSince < 0 || nSince >= sDribbleRecheckTicks + s.nLevelsBelowTop
++            || (nSince > 0 && s.pView->bJudged))
++        {
++            Judge(s, &plan);
++        }
++        else if (plan.bFound)
++        {
++            ValueDribbleChipEndAgain(s.pFielder, &plan.run);
++            if (plan.bLungeFound)
++            {
++                ValueDribbleChipEndAgain(s.pFielder, &plan.lunge.end);
++                plan.lunge.fEv = plan.lunge.end.fEv - plan.lunge.fFoul + plan.lunge.fEarly;
++            }
++            plan.fEv = plan.bLunge ? plan.lunge.fEv - plan.lunge.fEarly : plan.run.fEv;
++        }
++        Fill(s, plan, pOption);
++    }
++
++    virtual bool Confirm(const PilotSituation& s, PilotOption* pOption)
++    {
++        DribbleChipPlan& plan = sDribbleChipPlan[s.pFielder->m_pTeam->m_nSide & 1];
++        if (plan.nFrame != s.nFrame)
++        {
++            Judge(s, &plan);
++            pOption->nTerms = 0;
++            Fill(s, plan, pOption);
++        }
++        return pOption->bPossible;
++    }
++
++private:
++    // Judges a chip along each Dribble way and keeps the best.
++    static void Judge(const PilotSituation& s, DribbleChipPlan* pPlan)
++    {
++        static DribbleChipPlan sCandidates[DRIBBLE_WAYS];
++        cFielder* pFielder = s.pFielder;
++        int nSide = pFielder->m_pTeam->m_nSide & 1;
++        const DribbleView& view = *s.pView;
++        const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++        float fWidth = GetCarrierWidth(pFielder);
++        unsigned short aFacing = pFielder->m_DetChar.m_aActualFacingDirection;
++        int nCount = 0;
++        for (int i = 0; i < view.nWays && nCount < DRIBBLE_WAYS; i++)
++        {
++            unsigned short aChip = view.aWays[i].aHeading;
++            GetPilotWallAlong(v3Position.x, v3Position.y, fWidth, aChip, &aChip, NULL);
++            bool bSeen = false;
++            for (int j = 0; j < nCount && !bSeen; j++)
++            {
++                bSeen = sCandidates[j].aChip == aChip;
++            }
++            if (bSeen)
++            {
++                continue;
++            }
++            JudgeDribbleChip(s, aChip, &sCandidates[nCount]);
++            nCount++;
++        }
++        int nBest = -1;
++        for (int i = 0; i < nCount; i++)
++        {
++            const DribbleChipPlan& candidate = sCandidates[i];
++            if (!candidate.bFound)
++            {
++                continue;
++            }
++            bool bBetter = nBest < 0 || candidate.fEv > sCandidates[nBest].fEv + 0.0001f;
++            if (!bBetter && candidate.fEv > sCandidates[nBest].fEv - 0.0001f)
++            {
++                int nTurn = (s16)(unsigned short)(candidate.aChip - aFacing);
++                int nBestTurn = (s16)(unsigned short)(sCandidates[nBest].aChip - aFacing);
++                bBetter = sCandidates[nBest].aChip != view.aHeading
++                    && (candidate.aChip == view.aHeading
++                        || (nTurn < 0 ? -nTurn : nTurn) < (nBestTurn < 0 ? -nBestTurn : nBestTurn));
++            }
++            if (bBetter)
++            {
++                nBest = i;
++            }
++        }
++        if (nBest >= 0)
++        {
++            *pPlan = sCandidates[nBest];
++            DescribeDribbleChip(*pPlan, pPlan->szWhy, sizeof(pPlan->szWhy));
++        }
++        else
++        {
++            pPlan->bFound = false;
++            int nLength = 0;
++            sszDribbleChipNot[nSide][0] = '\0';
++            for (int i = 0; i < nCount && nLength < (int)sizeof(sszDribbleChipNot[0]) - 1; i++)
++            {
++                nLength += snprintf(sszDribbleChipNot[nSide] + nLength, sizeof(sszDribbleChipNot[0]) - nLength,
++                    "%s%.0f: %s", i > 0 ? "; " : "", GetCarrierDegrees(sCandidates[i].aChip), sCandidates[i].szWhy);
++            }
++        }
++        pPlan->nFrame = s.nFrame;
++        static char sszCandidates[8000];
++        int nLength = 0;
++        sszCandidates[0] = '\0';
++        for (int i = 0; i < nCount && nLength < (int)sizeof(sszCandidates) - 1; i++)
++        {
++            const DribbleChipPlan& candidate = sCandidates[i];
++            if (candidate.bFound)
++            {
++                nLength += snprintf(sszCandidates + nLength, sizeof(sszCandidates) - nLength,
++                    "%s%.0f%s: EV %+.3f (%s, picks it up in %.2f s at (%.1f, %.1f), run %+.3f then %s, kept %.2f",
++                    i > 0 ? "; " : "", GetCarrierDegrees(candidate.aChip), i == nBest ? " (chosen)" : "", candidate.fEv,
++                    candidate.bBack ? "back off the wall" : candidate.bWall ? "off the wall" : "straight",
++                    candidate.fPickup, candidate.v3Pickup.x, candidate.v3Pickup.y, candidate.run.fEv,
++                    candidate.run.parts.next.pThen, candidate.run.fKeep);
++                if (candidate.bLungeFound && nLength < (int)sizeof(sszCandidates) - 1)
++                {
++                    nLength += snprintf(sszCandidates + nLength, sizeof(sszCandidates) - nLength,
++                        "; lunge from %.2f s, has it in %.2f s, %+.3f, kept %.2f%s", candidate.lunge.lunge.fStart,
++                        candidate.lunge.lunge.fMeet, candidate.lunge.fEv,
++                        candidate.lunge.end.fKeep,
++                        candidate.bLunge ? ", planned" : "");
++                }
++                if (nLength < (int)sizeof(sszCandidates) - 1)
++                {
++                    nLength += snprintf(sszCandidates + nLength, sizeof(sszCandidates) - nLength, ")");
++                }
++            }
++            else
++            {
++                nLength += snprintf(sszCandidates + nLength, sizeof(sszCandidates) - nLength, "%s%.0f: not possible: %s",
++                    i > 0 ? "; " : "", GetCarrierDegrees(candidate.aChip), candidate.szWhy);
++            }
++        }
++        CarrierDetailLine("%s: chip judged (the Dribble's way %+.3f): %s", GetCarrierLabel(pFielder),
++            s.pView->current.fEv, sszCandidates);
++    }
++
++    static void Fill(const PilotSituation& s, const DribbleChipPlan& plan, PilotOption* pOption)
++    {
++        if (!plan.bFound)
++        {
++            pOption->bPossible = false;
++            pOption->pNotPossible = sszDribbleChipNot[s.pFielder->m_pTeam->m_nSide & 1];
++            return;
++        }
++        const DribbleChipEnd& end = plan.bLunge ? plan.lunge.end : plan.run;
++        pOption->eState = PILOT_CHIP;
++        pOption->aDirection = plan.aChip;
++        pOption->bDirection = true;
++        pOption->v3Point = end.end.v3Spot;
++        pOption->fEv = plan.fEv;
++        AddPilotEvTerm(pOption, "position", end.parts.fPosition);
++        AddPilotEvTerm(pOption, "open", end.parts.fOpenLag);
++        AddPilotEvTerm(pOption, "lose", end.parts.fLose);
++        AddPilotEvTerm(pOption, "answers", end.end.fAnswers);
++        AddPilotEvTerm(pOption, "next", end.parts.next.fBest - end.parts.next.fRun);
++        if (plan.bLunge)
++        {
++            AddPilotEvTerm(pOption, "foul", plan.lunge.fFoul);
++        }
++        SetPilotOptionWhy(pOption, "%s", plan.szWhy);
++    }
++};
++static PilotDribbleChipEvaluator sPilotDribbleChipEvaluator;
++
+ PilotEvaluator* GetPilotEvaluator(int eAction)
+ {
+     switch (eAction)
+@@ -7952,6 +9395,306 @@ public:
+     }
+ };
+ 
++// Chip: turns toward the chip's direction, chips and follows the ball until he
++// picks it up or a lunge is better. Gives up this long after the planned pickup.
++static float sDribbleChipFollowLate = 0.5f;
++
++class PilotDribbleChip : public PilotState
++{
++public:
++    PilotDribbleChip()
++        : mpFielder(NULL)
++        , mbAiming(false)
++        , mbInFlight(false)
++    {
++        Reset();
++    }
++
++    virtual const char* GetName() const { return "Chip"; }
++
++    virtual bool Enter(cFielder* pFielder, const PilotNext&)
++    {
++        int nSide = pFielder->m_pTeam->m_nSide & 1;
++        const DribbleChipPlan& plan = sDribbleChipPlan[nSide];
++        int nFrame = GetFixedUpdateTask()->GetFrame();
++        if (pFielder->m_pBall == NULL || !plan.bFound || plan.nFrame != nFrame)
++        {
++            return false;
++        }
++        mPlan = plan;
++        mpFielder = pFielder;
++        mnEnterFrame = nFrame;
++        mbAiming = true;
++        mbInFlight = false;
++        mnChip = -1;
++        mnKick = -1;
++        mnTurboEnd = -1;
++        mfTurboSpeed = 0.0f;
++        mnBounce = -1;
++        nlVec3Set(mv3Bounce, 0.0f, 0.0f, 0.0f);
++        mfLastUp = 0.0f;
++        mnLunge = -1;
++        mbLungeJudged = false;
++        int nTurn = (s16)(unsigned short)(mPlan.aChip - pFielder->m_DetChar.m_aActualFacingDirection);
++        nTurn = nTurn < 0 ? -nTurn : nTurn;
++        mnMaxAim = sDribbleChipMaxAimTicks;
++        mnMaxAim = mnMaxAim > mPlan.nAimTicks + sDribbleChipMaxAimTicks / 2 ? mnMaxAim
++                                                                            : mPlan.nAimTicks + sDribbleChipMaxAimTicks / 2;
++        return true;
++    }
++
++    virtual bool Update(cFielder* pFielder, float, PilotNext* pNext)
++    {
++        int nSide = pFielder->m_pTeam->m_nSide & 1;
++        int nTicks = GetFixedUpdateTask()->GetFrame() - mnEnterFrame;
++        float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++        unsigned short aFacing = pFielder->m_DetChar.m_aActualFacingDirection;
++        static char sszReason[2][700];
++        char* szReason = sszReason[nSide];
++        if (mbAiming)
++        {
++            if (pFielder->m_pBall == NULL || pFielder->m_eActionState != ACTION_RUNNING_WB)
++            {
++                return End(pNext, "ball or run lost while aiming the chip");
++            }
++            int nOff = (s16)(unsigned short)(mPlan.aChip - aFacing);
++            nOff = nOff < 0 ? -nOff : nOff;
++            if (nOff > (int)sDribbleChipAimTolerance || pFielder->GetCurrentAnimID() == 24
++                || pFielder->GetCurrentAnimID() == 25)
++            {
++                if (nTicks >= mnMaxAim)
++                {
++                    snprintf(szReason, sizeof(sszReason[0]), "target direction not reached (%.0f off after %d ticks)",
++                        GetCarrierDegrees((unsigned short)nOff), nTicks);
++                    snDribbleChipAimFailed[nSide] = GetFixedUpdateTask()->GetFrame();
++                    return End(pNext, szReason);
++                }
++                SteerPilot(pFielder, mPlan.aChip, sDribbleChipAimLead);
++                return false;
++            }
++            pFielder->mActionRunPassVars.nHeldTicks = sDribbleChipHoldTicks;
++            pFielder->InitActionRunningPass();
++            if (pFielder->m_eActionState != ACTION_RUNNING_PASS)
++            {
++                return End(pNext, "the chip did not start");
++            }
++            mbAiming = false;
++            mbInFlight = true;
++            mnChip = nTicks;
++            PilotNote(pFielder, "chips %s toward %.0f after %d ticks (planned %d), at %.1f/s, charge %.1f",
++                mPlan.bBack ? "back off the wall" : mPlan.bWall ? "off the wall" : "straight", GetCarrierDegrees(aFacing),
++                nTicks, mPlan.nAimTicks,
++                pFielder->m_DetChar.m_fActualSpeed, GetBallChargeValue(g_pBall, 0));
++            return false;
++        }
++        if (IsPilotKnockedDown(pFielder))
++        {
++            snprintf(szReason, sizeof(sszReason[0]), "knocked down (action %d)", (int)pFielder->m_eActionState);
++            return End(pNext, szReason);
++        }
++        const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++        if (mnKick < 0 && pFielder->m_pBall == NULL)
++        {
++            mnKick = nTicks;
++        }
++        if (pFielder->m_eActionState == ACTION_SLIDE_ATTACK)
++        {
++            return false;
++        }
++        if (mnKick >= 0 && g_pBall->m_pOwner == pFielder && pFielder->m_pBall != NULL)
++        {
++            snprintf(szReason, sizeof(sszReason[0]), "picked up after %.2f s at (%.1f, %.1f) (planned %.2f s at (%.1f, "
++                "%.1f), %.1f off); %s", (float)nTicks * fTick, v3Position.x, v3Position.y, mPlan.fPickup,
++                mPlan.v3Pickup.x, mPlan.v3Pickup.y, GetCarrierDistance(v3Position, mPlan.v3Pickup), Describe(fTick));
++            return End(pNext, szReason);
++        }
++        if (g_pBall->m_pOwner != NULL && g_pBall->m_pOwner != pFielder)
++        {
++            snprintf(szReason, sizeof(sszReason[0]), "the ball taken by %s", GetCarrierLabel(g_pBall->m_pOwner));
++            return End(pNext, szReason);
++        }
++        const nlVector3& v3Ball = g_pBall->m_v3Position;
++        const nlVector3& v3BallVelocity = g_pBall->m_v3Velocity;
++        if (mnKick >= 0 && mnTurboEnd < 0 && pFielder->m_eActionState != ACTION_RUNNING_PASS)
++        {
++            mnTurboEnd = nTicks;
++            mfTurboSpeed = pFielder->m_DetChar.m_fActualSpeed;
++        }
++        if (mnKick >= 0 && nTicks - mnKick >= sDribbleChipKickTicks && mnBounce < 0 && mfLastUp < 0.0f
++            && v3BallVelocity.z > 0.0f
++            && v3Ball.z < sDribbleChipPickupHeight)
++        {
++            mnBounce = nTicks;
++            mv3Bounce = v3Ball;
++        }
++        mfLastUp = v3BallVelocity.z;
++        if (mnKick >= 0 && Lunge(pFielder, nTicks))
++        {
++            return false;
++        }
++        if (pFielder->m_eActionState == ACTION_RUNNING_PASS)
++        {
++            if (g_pBall->m_pOwner == pFielder)
++            {
++                SteerPilot(pFielder, mPlan.aChip);
++            }
++            else
++            {
++                DribbleChipFlight ahead;
++                GetDribbleChipFlightNow(mnBounce >= 0 ? 1 : 0, &ahead);
++                int nLead = (int)(sDribbleChipSteerLead / fTick + 0.5f);
++                for (int k = 0; k < nLead; k++)
++                {
++                    bool bBounced;
++                    StepDribbleChipBall(&ahead, fTick, &bBounced);
++                }
++                SteerPilotTo(pFielder, ahead.v3Position);
++            }
++        }
++        else
++        {
++            nlVector3 v3Target;
++            PredictBallPosition(g_pBall, &v3Target, sDribbleChipFollowLead);
++            SteerPilotTo(pFielder, v3Target);
++        }
++        if ((float)nTicks * fTick > mPlan.fPickup + sDribbleChipFollowLate)
++        {
++            snprintf(szReason, sizeof(sszReason[0]), "not picked up in time (%.2f s; planned %.2f s at (%.1f, %.1f)): "
++                "the ball at (%.1f, %.1f, height %.2f) %.1f/s, %.1f from him; %s", (float)nTicks * fTick,
++                mPlan.fPickup, mPlan.v3Pickup.x, mPlan.v3Pickup.y, v3Ball.x, v3Ball.y, v3Ball.z,
++                nlSqrt(v3BallVelocity.GetLengthSq3D(), true), nlSqrt(nlVec3DistanceSquared2D(v3Ball, v3Position), true),
++                Describe(fTick));
++            return End(pNext, szReason);
++        }
++        return false;
++    }
++
++    virtual void Reset()
++    {
++        mpFielder = NULL;
++        mbAiming = false;
++        mbInFlight = false;
++    }
++
++    virtual bool HoldsLooseBall(cFielder* pFielder) const { return mbInFlight && !IsPilotKnockedDown(pFielder); }
++
++private:
++    // Lunges when that beats running after the ball; true when the slide started.
++    bool Lunge(cFielder* pFielder, int nTicks)
++    {
++        if (mnLunge >= 0 || mnBounce < 0 || pFielder->m_eActionState != ACTION_RUNNING || g_pBall->m_pOwner != NULL)
++        {
++            return false;
++        }
++        float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++        PilotChaseStart start;
++        start.v3Position = pFielder->m_DetChar.m_v3Position;
++        start.fSpeed = pFielder->m_DetChar.m_fActualSpeed;
++        start.aMove = pFielder->m_DetChar.m_aActualMovementDirection;
++        start.fFrom = 0.0f;
++        start.fNoPickup = pFielder->m_DetPlayer.m_tNoPickupTimer.GetSeconds();
++        start.fBallNoPickup = g_pBall->m_tNoPickupTimer.GetSeconds();
++        GetDribbleChipFlightNow(1, &start.ball);
++        start.nLungeStarts = 1;
++        start.fMaxTime = sDribbleChipMaxPickup;
++        PilotChaseRun run;
++        ChasePilotBall(pFielder, start, &run, &mLunge.lunge, NULL, NULL, 0);
++        if (!mLunge.lunge.bFound)
++        {
++            return false;
++        }
++        float fSeen = -(float)nTicks * fTick;
++        float fCharge = GetBallChargeValue(g_pBall, 0);
++        float fRunPickup = run.bFound ? run.fTime : mPlan.fPickup - (float)nTicks * fTick;
++        float fRunEv = -EvRisk(pFielder, run.bFound ? run.v3Spot : g_pBall->m_v3Position);
++        if (run.bFound)
++        {
++            ValueDribbleChipEnd(pFielder, run.v3Spot, run.fTime, run.fTime, run.fSpeed, run.aMove,
++                GetPilotChargeAfter(fCharge, run.fTime), fSeen, NULL, 0, &mRun);
++            fRunEv = mRun.fEv;
++        }
++        ValueDribbleChipLunge(pFielder, fRunPickup, fCharge, fSeen, &mLunge);
++        bool bLunge = mLunge.fEv > fRunEv + sEvSwitchMargin;
++        char szLunge[800];
++        DescribeDribbleChipLunge(mLunge, szLunge, sizeof(szLunge));
++        static char sszWhy[2][1400];
++        char* szWhy = sszWhy[pFielder->m_pTeam->m_nSide & 1];
++        char szRun[420];
++        szRun[0] = '\0';
++        if (run.bFound)
++        {
++            DescribeDribbleChipEnd(mRun, szRun, sizeof(szRun));
++        }
++        snprintf(szWhy, sizeof(sszWhy[0]), "%s; against the run's %+.3f (%s %.2f s at (%.1f, %.1f)%s%s)", szLunge, fRunEv,
++            run.bFound ? "picks it up in" : "no pickup by", run.bFound ? run.fTime : sDribbleChipMaxPickup,
++            run.bFound ? run.v3Spot.x : 0.0f, run.bFound ? run.v3Spot.y : 0.0f, run.bFound ? ", " : "", szRun);
++        if (!bLunge)
++        {
++            if (!mbLungeJudged)
++            {
++                mbLungeJudged = true;
++                CarrierDetailLine("%s: Chip: runs on, no lunge: %s", GetCarrierLabel(pFielder), szWhy);
++            }
++            return false;
++        }
++        pFielder->InitActionSlideAttack(NULL, mLunge.lunge.aim.fAimTime, 0);
++        if (pFielder->m_eActionState != ACTION_SLIDE_ATTACK)
++        {
++            return false;
++        }
++        mnLunge = nTicks;
++        PilotNote(pFielder, "lunges at the ball %.2f s after the chip's start: %s", (float)nTicks * fTick, szWhy);
++        return true;
++    }
++
++    // The real kick, bounce and turbo end against the plan.
++    const char* Describe(float fTick)
++    {
++        static char szText[520];
++        snprintf(szText, sizeof(szText), "the chip at tick %d (planned %d), the kick %.2f s (planned %.2f), the first "
++            "bounce %.2f s at (%.1f, %.1f) (planned %.2f s at (%.1f, %.1f)), the turbo to %.2f s at %.1f/s (planned "
++            "%.2f s at %.1f/s)", mnChip, mPlan.nAimTicks, mnKick >= 0 ? (float)mnKick * fTick : -1.0f, mPlan.fKick,
++            mnBounce >= 0 ? (float)mnBounce * fTick : -1.0f, mv3Bounce.x, mv3Bounce.y,
++            mPlan.fBounce < 90.0f ? mPlan.fBounce : -1.0f, mPlan.v3Bounce.x, mPlan.v3Bounce.y,
++            mnTurboEnd >= 0 ? (float)mnTurboEnd * fTick : -1.0f, mfTurboSpeed, mPlan.fTurboEnd, mPlan.fTurboSpeed);
++        if (mnLunge >= 0)
++        {
++            int nLength = (int)strlen(szText);
++            snprintf(szText + nLength, sizeof(szText) - nLength, "; the lunge at %.2f s (the slide's pickup %.2f s "
++                "later planned)", (float)mnLunge * fTick, mLunge.lunge.aim.fMeet);
++        }
++        return szText;
++    }
++
++    // Back to the Dribble with the reason.
++    bool End(PilotNext* pNext, const char* pReason)
++    {
++        mbAiming = false;
++        mbInFlight = false;
++        pNext->eState = PILOT_DRIBBLE;
++        pNext->pReason = pReason;
++        return true;
++    }
++
++    DribbleChipPlan mPlan;
++    cFielder* mpFielder;
++    int mnEnterFrame;
++    int mnMaxAim;
++    bool mbAiming;
++    bool mbInFlight;
++    int mnChip;
++    int mnKick;
++    int mnTurboEnd;
++    float mfTurboSpeed;
++    int mnBounce;
++    nlVector3 mv3Bounce;
++    float mfLastUp;
++    int mnLunge;
++    bool mbLungeJudged;
++    DribbleChipLungeValue mLunge;
++    DribbleChipEnd mRun;
++};
++
+ // Each side's pilot and its states.
+ struct PilotMemory
+ {
+@@ -7967,6 +9710,7 @@ static PilotCharge sPilotCharge[2];
+ static PilotShoot sPilotShoot[2];
+ static PilotPass sPilotPass[2];
+ static PilotDeke sPilotDeke[2];
++static PilotDribbleChip sPilotDribbleChip[2];
+ // The aim of the pilot's next shot, kept for at most 1 s.
+ static float sfPilotShotAim[2];
+ static int snPilotShotAimFielder[2] = { -1, -1 };

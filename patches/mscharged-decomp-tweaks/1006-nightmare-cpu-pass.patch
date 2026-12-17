@@ -1,0 +1,1264 @@
+Subject: Nightmare CPU: Pass
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+The pilot's Pass (1003): each teammate, ground and lob, with the
+interceptions on its way (the goalie's included), the receiver's run and
+next move and the pass's charge; the Pass's evaluator and state.
+
+diff --git a/include/Game/AI/Pilot.h b/include/Game/AI/Pilot.h
+index 2553a3c03b1d..02f5b622c7c4 100644
+--- a/include/Game/AI/Pilot.h
++++ b/include/Game/AI/Pilot.h
+@@ -105,6 +105,18 @@ float GetPilotRunChance(cFielder* pFielder, const nlVector3& v3Velocity, float f
+ // game's avoidance or smoothing; SteerPilotTo toward a point in the field.
+ void SteerPilot(cFielder* pFielder, unsigned short aDirection, float fMinLead = 1.0f);
+ void SteerPilotTo(cFielder* pFielder, const nlVector3& v3Target);
++// The pilot's best pass from a spot; false when nobody can receive.
++struct PilotPassPick
++{
++    cPlayer* pTarget;
++    bool bLob;
++    float fEv;
++    char szWhy[700];
++    char szAll[5000];
++};
++bool ChoosePilotPass(cFielder* pPasser, const nlVector3& v3From, float fDelay, bool bFromVolley, PilotPassPick* pPick);
++// Logs a pass's real lead spot against the predicted one.
++void DescribePilotPassSpot(cFielder* pMate, bool bLob, const nlVector3& v3Actual, char* szText, int nSize);
+ // The chance that nothing hits him standing on a spot until fBy.
+ float GetPilotSpotChance(cFielder* pFielder, const nlVector3& v3Spot, float fReactFrom, float fBy, char* szWhat,
+     int nWhatSize);
+diff --git a/src/Game/AI/DesireRunToNet.cpp b/src/Game/AI/DesireRunToNet.cpp
+index 8138eca1fdcd..d8560d9f1ba7 100644
+--- a/src/Game/AI/DesireRunToNet.cpp
++++ b/src/Game/AI/DesireRunToNet.cpp
+@@ -195,6 +195,10 @@ static float sSlideBallReach = 0.8f;
+ static float sDangerLookAhead = 1.0f;
+ // Below level 5 a tackle is seen up to this much later per level.
+ static float sDangerLatePerLevel = 0.02f;
++// A pass needs this long from the decision to leave the foot.
++static const float sPassReleaseTime = 0.1f;
++// The ball cannot be taken this long after a pass.
++static const float sPassNoPickupTime = 0.1f;
+ static float sEvOwnHalfShotOn = 5.0f;
+ static float sEvRangeStrong = 20.6f;
+ static float sEvRangeMedium = 18.0f;
+@@ -2737,12 +2741,621 @@ static float GetCarrierGoalDistance(cFielder* pFielder)
+     return GetCarrierDistance(pFielder->m_DetChar.m_v3Position, pFielder->m_pTeam->GetOtherNet()->m_v3NetLocation);
+ }
+ 
++// The pass target: the script's best, else the native one.
++static cPlayer* ChooseCarrierPassTarget(cFielder* pFielder)
++{
++    cPlayer* pTarget = NULL;
++    DesireUpdate vBest = CallFielderFuzzyFunction(pFielder->GetFuzzyRuntime(), pFielder, "BestPassTarget");
++    if (vBest.GetFloatParameter(4) > 0.0f)
++    {
++        pTarget = vBest.mData.pPlayer;
++    }
++    if (pTarget == NULL || pTarget == pFielder || pTarget->m_pTeam != pFielder->m_pTeam
++        || pTarget->m_eClassType != FIELDER || ((cFielder*)pTarget)->IsFallenDown())
++    {
++        pTarget = FindBestPassTarget(pFielder, false);
++    }
++    return pTarget != pFielder ? pTarget : NULL;
++}
++// A pass leaves the foot this long after it starts.
++static float sPassKickTime = 0.04f;
++extern bool gbUsePassCharging;
++extern float gMinPlaymakerPassCharge;
++extern float gMaxPlaymakerPassCharge;
++
++
++// The ball's charge after a pass.
++static float AddPassCharge(cFielder* pFielder, float fCharge)
++{
++    if (gbUsePassCharging)
++    {
++        float fPercent = InterpolateRangeClamped(0.0f, 1.0f, 0.5f, 1.0f, GetPlaymakerRating(pFielder->GetTweaks()));
++        fCharge += Interpolate(gMinPlaymakerPassCharge, gMaxPlaymakerPassCharge, fPercent);
++    }
++    return CapBallCharge(fCharge);
++}
++
++static float GetBallChargeAfterPass(cFielder* pFielder)
++{
++    return AddPassCharge(pFielder, GetBallChargeValue(g_pBall, 0));
++}
++
++// A pass, as the game plays it: its speed and lead spot, the opponents who
++// could intercept it, the receiver's first hit and his run on. The ground
++// reception's end lag:
++static float sPassGroundLag = 0.22f;
++// Items lying in the way stop a pass; a teammate in the way blocks it by the
++// chance he is still there.
++static float sPassBlockItemSpeed = 0.5f;
++static float sPassBlockItemHeight = 0.5f;
++static float sPassBlocked = 0.0f;
++// The lane's chance when an opponent's body is in the ball's way.
++static float sPassBodyBlocked = 0.2f;
++static float sPassMateBlockSure = 0.1f;
++static float sPassMateBlockFade = 0.3f;
++static float sPassLobLag = 0.4f;
++static float sPassBallWidth = 0.18f;
++static float sPassLeadRadius = 6.0f;
++// The backslide meets the ball partway through its slowing down.
++static float sPassBackslideDecelShare = 0.5f;
+ extern float g_BallAirResistance;
++extern float gfPassThreatNetRange;
++extern float gBallPredictionAirResistanceScale;
++extern float gBallPredictionGravityScale;
++extern float g_fMaxVolleyPassUpSpeed;
++// The goalie against a pass: his speed, his reach and the highest lob he takes.
++static float sGoalieInterceptSpeed = 10.0f;
++static float sGoalieInterceptReach = 1.5f;
++static float sGoalieInterceptHeight = 2.0f;
++
++// The pass's speed, as the game computes it; a pass out of a volley takes the volley speeds.
++static float GetPilotPassSpeed(cFielder* pPasser, float fDistance, bool bLob, bool bFromVolley)
++{
++    PlayerTweaks* pTweaks = pPasser->GetTweaks();
++    bool bVolley = bLob || bFromVolley;
++    float fMin = bVolley ? GetSlowestVolleyPassSpeed(pTweaks) : GetSlowestGroundPassSpeed(pTweaks);
++    float fMax = bVolley ? GetFastestVolleyPassSpeed(pTweaks) : GetFastestGroundPassSpeed(pTweaks);
++    float fShare = (fDistance - 0.1f) / (12.5f - 0.1f) - 0.08f;
++    float fCharge = GetBallChargeValue(g_pBall, 0);
++    fShare += (fCharge > 1.0f ? 0.02f : 0.0f) + (fCharge > 2.0f ? 0.02f : 0.0f) + (fCharge > 3.0f ? 0.02f : 0.0f)
++        + (fCharge >= 4.0f ? 0.02f : 0.0f);
++    fShare = fShare < 0.0f ? 0.0f : fShare > 1.0f ? 1.0f : fShare;
++    return Interpolate(fMin, fMax, fShare);
++}
++
++// The last lead spot per receiver, for the reception's log.
++struct PilotPassSpotRecord
++{
++    int nFrame;
++    bool bLob;
++    int eDirection;
++    float fSpeed;
++    nlVector3 v3Spot;
++    nlVector3 v3Mate;
++    nlVector3 v3MateVelocity;
++    nlVector3 v3Ball;
++};
++static PilotPassSpotRecord sPilotPassSpots[2][4];
++
++// The lead spot the game's pass will go to. bPerfect: the perfect pass out of a volley.
++static void GetPilotPassSpot(cFielder* pPasser, cFielder* pMate, bool bLob, float fSpeed, bool bPerfect,
++    nlVector3* pSpot)
++{
++    InterpreterCore* pInterpreter = (InterpreterCore*)pMate->GetFuzzyRuntime();
++    eFieldDirection eDirection
++        = (eFieldDirection)CallPlayersFuzzyFunction(pInterpreter, "PassDirection", pPasser, pMate).AsInt();
++    SSearchBestPass search(pPasser, pMate, bLob, bPerfect, fSpeed);
++    search.m_bDebugOn = false;
++    search.FindBestPosition(*pSpot, pMate->m_DetChar.m_v3Position, eDirection, &pPasser->m_DetChar.m_v3Position,
++        sPassLeadRadius, 0xAAAA);
++    float fRadius = 0.0f;
++    pMate->m_pPhysicsCharacter->GetRadius(&fRadius);
++    cField::FixOutOfBoundsPosition(*pSpot, fRadius + 0.25f, true);
++    int nIndex = pMate->m_DetPlayer.m_ID;
++    if (nIndex >= 0 && nIndex < 4)
++    {
++        PilotPassSpotRecord& record = sPilotPassSpots[pMate->m_pTeam->m_nSide & 1][nIndex];
++        record.nFrame = GetFixedUpdateTask()->GetFrame();
++        record.bLob = bLob;
++        record.eDirection = (int)eDirection;
++        record.fSpeed = fSpeed;
++        record.v3Spot = *pSpot;
++        record.v3Mate = pMate->m_DetChar.m_v3Position;
++        record.v3MateVelocity = pMate->GetVelocity();
++        record.v3Ball = g_pBall->m_v3Position;
++    }
++}
++
++void DescribePilotPassSpot(cFielder* pMate, bool bLob, const nlVector3& v3Actual, char* szText, int nSize)
++{
++    BeginPilotEpoch();
++    int nIndex = pMate->m_DetPlayer.m_ID;
++    const PilotPassSpotRecord* pRecord
++        = nIndex >= 0 && nIndex < 4 ? &sPilotPassSpots[pMate->m_pTeam->m_nSide & 1][nIndex] : NULL;
++    int nAge = pRecord != NULL ? GetFixedUpdateTask()->GetFrame() - pRecord->nFrame : 999;
++    if (pRecord == NULL || pRecord->bLob != bLob || nAge < 0 || nAge > 15)
++    {
++        snprintf(szText, nSize, "the lead spot (%.1f, %.1f), none predicted", v3Actual.x, v3Actual.y);
++        return;
++    }
++    snprintf(szText, nSize,
++        "the lead spot (%.1f, %.1f), predicted (%.1f, %.1f) %.2f s before, %.1f off (direction %d, speed %.1f; "
++        "then he at (%.1f, %.1f) moving (%.1f, %.1f), the ball at (%.1f, %.1f); now he at (%.1f, %.1f) moving "
++        "(%.1f, %.1f))",
++        v3Actual.x, v3Actual.y, pRecord->v3Spot.x, pRecord->v3Spot.y, GetCarrierSeconds(nAge),
++        GetCarrierDistance(v3Actual, pRecord->v3Spot), pRecord->eDirection, pRecord->fSpeed, pRecord->v3Mate.x,
++        pRecord->v3Mate.y, pRecord->v3MateVelocity.x, pRecord->v3MateVelocity.y, pRecord->v3Ball.x, pRecord->v3Ball.y,
++        pMate->m_DetChar.m_v3Position.x, pMate->m_DetChar.m_v3Position.y, pMate->GetVelocity().x,
++        pMate->GetVelocity().y);
++}
++
++// One rated pass: its lead spot and flight, the first hit on the receiver, the
++// lane, the backslide and his run on. Times are from now.
++struct PilotPassRating
++{
++    cFielder* pMate;
++    bool bLob;
++    bool bFromVolley;
++    int nFrame;
++    float fSpeed;
++    float fDistance;
++    nlVector3 v3Spot;
++    float fKick;
++    float fContact;
++    // The ball's flight; whether it arrives before he may take it.
++    float fFlight;
++    bool bTooClose;
++    float fLag;
++    // His first hit there.
++    float fHit;
++    char szHit[120];
++    CarrierHit hit;
++    // The lane: the least chance to get past the opponents (1: nobody can be
++    // there), whose, when and where.
++    float fLane;
++    OpponentArrival laneArrival;
++    const char* szLaneWho;
++    float fInterceptAt;
++    nlVector3 v3InterceptPoint;
++    cPlayer* pInterceptor;
++    // The chance it gets past his teammates (1: none in the way) and the one
++    // most likely to stop it.
++    float fMateThrough;
++    cFielder* pMateBlock;
++    float fMateBlockAt;
++    nlVector3 v3MateBlockPoint;
++    bool bBackslide;
++    nlVector3 v3SlideEnd;
++    float fSlideEnd;
++    // The backslide's first hit after it, and the chance of none before it.
++    float fBackslideHit;
++    float fBackslideKeep;
++    // The backslide's own lane up to where it meets the ball.
++    float fMeetLane;
++    nlVector3 v3MeetPoint;
++    float fMateThroughMeet;
++    // Dribbling on from the contact and from the backslide's end.
++    DribbleTeleport runStart;
++    PilotEndRun run;
++    DribbleTeleport slideStart;
++    PilotEndRun slideRun;
++};
++
++// The first hit on him along a path: every opponent but pIgnore, and every
++// item. *ppWho: the opponent (NULL: an item or none).
++static float GetDribblePathHit(cFielder* pFielder, const nlVector3& v3Spot, const DribblePath& path, cFielder* pIgnore,
++    float fReactFrom, float fItemsFrom, cFielder** ppWho)
++{
++    float fFirst = 99.0f;
++    *ppWho = NULL;
++    float fWidth = GetCarrierWidth(pFielder);
++    cTeam* pOtherTeam = pFielder->m_pTeam->GetOtherTeam();
++    for (int i = 0; i < 4; i++)
++    {
++        cFielder* pOpponent = pOtherTeam->GetFielder(i);
++        if (pOpponent == NULL || pOpponent == pIgnore || !pOpponent->mbTangible)
++        {
++            continue;
++        }
++        bool bUnderWay;
++        float fTime = GetOpponentHitTime(fWidth, pOpponent, v3Spot, path.v3EndVelocity, OPPONENT_REACH_FIELDER,
++            &bUnderWay, fReactFrom, &path);
++        if (fTime < fFirst)
++        {
++            fFirst = fTime;
++            *ppWho = pOpponent;
++        }
++    }
++    for (int i = 0; i < 25; i++)
++    {
++        CarrierItem item;
++        if (!GetCarrierItem(pFielder, i, &item))
++        {
++            continue;
++        }
++        float fTime = GetSpotItemContact(pFielder, item, v3Spot, path.v3EndVelocity, fItemsFrom, &path);
++        if (fTime < fFirst)
++        {
++            fFirst = fTime;
++            *ppWho = NULL;
++        }
++    }
++    return fFirst;
++}
+ 
++// The receiver's speed after a ground or lob reception, as a share of his run
++// speed, for dribbling on from the contact.
++static float sPassReceiveSpeedGround = 0.45f;
++static float sPassReceiveSpeedLob = 0.3f;
+ 
+ static void JudgeDribbleFromEnd(cFielder* pFielder, const nlVector3& v3Spot, float fAct, const DribbleTeleport& start,
+     float fCharge, float fDekeBack, PilotEndRun* pRun);
+ 
++static void JudgePassRun(cFielder* pMate, const nlVector3& v3From, PilotPassRating* pRating)
++{
++    float fRunSpeed = pMate->GetSpeedPowerupAdjusted(pMate->GetTweaks()->GetRunningSpeed());
++    float fStartSpeed = (pRating->bLob ? sPassReceiveSpeedLob : sPassReceiveSpeedGround) * fRunSpeed;
++    const nlVector3& v3Spot = pRating->v3Spot;
++    float fCharge = GetBallChargeValue(g_pBall, 0);
++    float fDekeBack = pMate->mtPostDekeTimer.GetSeconds();
++    pRating->runStart = GetDribbleEndStart(nlATan2Angle(v3From.y - v3Spot.y, v3From.x - v3Spot.x), fStartSpeed,
++        pRating->fKick, pRating->fContact);
++    JudgeDribbleFromEnd(pMate, v3Spot, pRating->fContact + pRating->fLag, pRating->runStart, fCharge, fDekeBack,
++        &pRating->run);
++    pRating->slideRun.bJudged = false;
++    pRating->slideRun.bRun = false;
++    if (pRating->bBackslide)
++    {
++        const nlVector3& v3Mate = pMate->m_DetChar.m_v3Position;
++        const nlVector3& v3End = pRating->v3SlideEnd;
++        pRating->slideStart = GetDribbleEndStart(nlATan2Angle(v3End.y - v3Mate.y, v3End.x - v3Mate.x),
++            pMate->GetSpeedPowerupAdjusted(GetJogSpeed(pMate->GetTweaks())), pRating->fKick, pRating->fSlideEnd);
++        JudgeDribbleFromEnd(pMate, v3End, pRating->fSlideEnd, pRating->slideStart, fCharge, fDekeBack,
++            &pRating->slideRun);
++    }
++}
++
++// A pass kicked from the air: its height over time. The backslide needs it
++// below this height.
++extern float g_BallBounceGround;
++static float sPassBackslideLow = 0.36f;
++
++static float GetPassBallHeight(float fFrom, float fDown, float fTime)
++{
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    float fAir = g_pBall->m_pPhysicsBall->GetBallAirResistance();
++    float fGravity = g_pBall->m_pPhysicsBall->GetGravity();
++    float fRestitution = g_pGame->mpTerrain->GetRestitution(g_BallBounceGround);
++    float fRadius = g_pBall->GetScaledContactRadius(1.0f);
++    float fZ = fFrom;
++    float fVZ = fDown;
++    for (float fAt = 0.0f; fAt < fTime; fAt += fTick)
++    {
++        fVZ += (fVZ > 0.0f ? -fAir * fVZ : g_BallAirResistance * fVZ) * fTick + fGravity * fTick;
++        fZ += fVZ * fTick;
++        if (fZ < fRadius && fVZ < 0.0f)
++        {
++            fZ = fRadius;
++            fVZ = -fVZ * fRestitution;
++        }
++    }
++    return fZ;
++}
++
++// Rates one ground or lob pass to a teammate.
++static void RatePilotPassTo(cFielder* pPasser, const nlVector3& v3From, float fDelay, cFielder* pMate, bool bLob,
++    bool bFromVolley, PilotPassRating* pRating)
++{
++    pRating->pMate = pMate;
++    pRating->bLob = bLob;
++    pRating->bFromVolley = bFromVolley;
++    pRating->nFrame = GetFixedUpdateTask()->GetFrame();
++    const nlVector3& v3Ball = g_pBall->m_pOwner == pPasser && fDelay <= 0.0f ? g_pBall->m_v3Position : v3From;
++    float fSpeed = GetPilotPassSpeed(pPasser, GetCarrierDistance(v3Ball, pMate->m_DetChar.m_v3Position), bLob,
++        bFromVolley);
++    nlVector3 v3Spot;
++    GetPilotPassSpot(pPasser, pMate, bLob, fSpeed, bFromVolley, &v3Spot);
++    float fDistance = GetCarrierDistance(v3From, v3Spot);
++    float fKick = fDelay + (bFromVolley ? 0.0f : sPassKickTime);
++    float fDrag = gBallPredictionAirResistanceScale * g_BallAirResistance;
++    float fFlight = fDistance / (fSpeed > 0.1f ? fSpeed : 0.1f);
++    if (!bLob && fDrag > 0.0001f)
++    {
++        float fShare = fDistance * fDrag / fSpeed;
++        fFlight = fShare < 0.99f ? -logf(1.0f - fShare) / fDrag : 99.0f;
++    }
++    float fContact = fKick + fFlight;
++    pRating->fFlight = fFlight;
++    pRating->bTooClose = fFlight < sPassNoPickupTime + FixedUpdateTask::GetPhysicsUpdateTick();
++    pRating->fSpeed = fSpeed;
++    pRating->fDistance = fDistance;
++    pRating->v3Spot = v3Spot;
++    pRating->fKick = fKick;
++    pRating->fContact = fContact;
++
++    bool bBackslide = false;
++    float fMeetAlong = 0.0f;
++    float fSlideEnd = 0.0f;
++    nlVector3 v3SlideEnd = v3Spot;
++    bool bFromAir = v3From.z >= sPassBackslideLow;
++    if (!bLob && fDistance > 0.01f && GetNightmareLevelsBelowTop(pMate->m_pTeam) == 0)
++    {
++        PlayerTweaks* pTweaks = pMate->GetTweaks();
++        float fSlideFull = GetSlideTime(pTweaks) + GetSlideDecelTime(pTweaks);
++        float fMeetTime = GetSlideTime(pTweaks) + sPassBackslideDecelShare * GetSlideDecelTime(pTweaks);
++        float fMeetSlide = GetCarrierSlideDistance(pMate, fMeetTime);
++        float fFullSlide = GetCarrierSlideDistance(pMate, fSlideFull - FixedUpdateTask::GetPhysicsUpdateTick());
++        fMeetAlong = fDistance - fMeetSlide;
++        float fShare = fMeetAlong * fDrag / fSpeed;
++        float fBallThere = fDrag > 0.0001f ? (fShare < 0.99f ? -logf(1.0f - fShare) / fDrag : 99.0f)
++                                           : fMeetAlong / (fSpeed > 0.1f ? fSpeed : 0.1f);
++        float fStart = fKick + fBallThere - fMeetTime;
++        bool bLow = !bFromAir
++            || GetPassBallHeight(v3From.z, g_pBall->m_v3Velocity.z < 0.0f ? g_pBall->m_v3Velocity.z : 0.0f, fBallThere)
++                < sPassBackslideLow;
++        if (bLow && fMeetAlong > 0.0f && fStart >= fKick && fFullSlide < fDistance
++            && fBallThere >= sPassNoPickupTime + FixedUpdateTask::GetPhysicsUpdateTick())
++        {
++            bBackslide = true;
++            fSlideEnd = fStart + fSlideFull;
++            nlVec3Set(v3SlideEnd, v3Spot.x + fFullSlide * (v3From.x - v3Spot.x) / fDistance,
++                v3Spot.y + fFullSlide * (v3From.y - v3Spot.y) / fDistance, 0.0f);
++        }
++    }
++
++    float fLane = 1.0f;
++    OpponentArrival laneArrival = { NULL, 99.0f, 99.0f, false };
++    const char* szLaneWho = NULL;
++    float fMeetLane = 1.0f;
++    nlVector3 v3MeetPoint = v3Spot;
++    float fMateThroughMeet = 1.0f;
++    float fInterceptAt = 0.0f;
++    nlVector3 v3InterceptPoint = v3Spot;
++    cPlayer* pInterceptor = NULL;
++    float fMateThrough = 1.0f;
++    float fMateBlockMost = 0.0f;
++    cFielder* pMateBlock = NULL;
++    float fMateBlockAt = 0.0f;
++    nlVector3 v3MateBlockPoint = v3Spot;
++    cTeam* pOtherTeam = pPasser->m_pTeam->GetOtherTeam();
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    float fLobK = gBallPredictionAirResistanceScale * g_pBall->m_pPhysicsBall->GetBallAirResistance();
++    float fLobG = gBallPredictionGravityScale * g_pBall->m_pPhysicsBall->GetGravity();
++    float fLobZ = v3Ball.z > 0.0f ? v3Ball.z : 0.18f;
++    float fLobUp = 0.0f;
++    float fLobOver = 1.0f;
++    if (bLob)
++    {
++        float fLobDZ = pMate->GetAirInterceptHeight(AIR_INTERCEPT_VOLLEY) - fLobZ;
++        if (fLobK > 0.0001f)
++        {
++            fLobOver = 1.0f - expf(-fLobK * fFlight);
++            fLobUp = fLobK / fLobOver * (fLobDZ - fLobG * fFlight / fLobK) + fLobG / fLobK;
++        }
++        else
++        {
++            fLobUp = fLobDZ / fFlight - 0.5f * fLobG * fFlight;
++        }
++        fLobUp = fLobUp < g_fMaxVolleyPassUpSpeed ? fLobUp : g_fMaxVolleyPassUpSpeed;
++    }
++    float fBallRadius = g_pBall->GetScaledContactRadius(1.0f);
++    for (int i = 0; i < 5 + 4 + 25 && fDistance > 0.01f; i++)
++    {
++        cFielder* pOpponent = i < 4 ? pOtherTeam->GetFielder(i) : NULL;
++        Goalie* pGoalie = i == 4 ? pOtherTeam->GetGoalie() : NULL;
++        cFielder* pBlockMate = i >= 5 && i < 9 ? pPasser->m_pTeam->GetFielder(i - 5) : NULL;
++        PowerupBase* pBlockItem = NULL;
++        if (i >= 5 && i < 9 && (pBlockMate == NULL || pBlockMate == pPasser || pBlockMate == pMate || !pBlockMate->mbTangible))
++        {
++            continue;
++        }
++        if (i >= 9)
++        {
++            CarrierItem item;
++            if (!GetCarrierItem(pPasser, i - 9, &item)
++                || nlVec3LengthSquared(item.pItem->m_v3Velocity) > sPassBlockItemSpeed * sPassBlockItemSpeed)
++            {
++                continue;
++            }
++            pBlockItem = item.pItem;
++        }
++        if (i < 4 && (pOpponent == NULL || !pOpponent->mbTangible))
++        {
++            continue;
++        }
++        if (i == 4 && (pGoalie == NULL || GetTeamSkillTweaks(pOtherTeam)->fGoalieCanInterceptPass < 0.5f))
++        {
++            continue;
++        }
++        if (i == 4 && GetCarrierDistance(v3Spot, pOtherTeam->m_pNet->m_v3NetLocation) >= gfPassThreatNetRange)
++        {
++            continue;
++        }
++        float fReachZ = 0.0f;
++        if (bLob && pOpponent != NULL)
++        {
++            float fGround = pOpponent->GetAirInterceptHeight(AIR_INTERCEPT_GROUND);
++            float fVolley = pOpponent->GetAirInterceptHeight(AIR_INTERCEPT_VOLLEY);
++            fReachZ = (fGround > fVolley ? fGround : fVolley) + fBallRadius;
++        }
++        else if (bLob)
++        {
++            fReachZ = (pBlockMate != NULL ? pBlockMate->GetAirInterceptHeight(AIR_INTERCEPT_GROUND)
++                                          : sPassBlockItemHeight)
++                + fBallRadius;
++        }
++        for (float fTime = 0.0f; fTime < fFlight; fTime += fTick)
++        {
++            float fAlong;
++            float fZ = 0.0f;
++            if (bLob)
++            {
++                float fDecay = fLobK > 0.0001f ? 1.0f - expf(-fLobK * fTime) : fTime / fFlight;
++                fAlong = fLobK > 0.0001f ? fDistance * fDecay / fLobOver : fDistance * fDecay;
++                fZ = fLobK > 0.0001f ? fLobZ + fLobG * fTime / fLobK + (fLobUp - fLobG / fLobK) * fDecay / fLobK
++                                     : fLobZ + fLobUp * fTime + 0.5f * fLobG * fTime * fTime;
++                if (fZ > (pGoalie != NULL ? sGoalieInterceptHeight : fReachZ))
++                {
++                    continue;
++                }
++            }
++            else
++            {
++                fAlong = fDrag > 0.0001f ? fSpeed * (1.0f - expf(-fDrag * fTime)) / fDrag : fSpeed * fTime;
++            }
++            float fShare = fAlong / fDistance;
++            nlVector3 v3Point;
++            nlVec3Set(v3Point, v3From.x + fShare * (v3Spot.x - v3From.x), v3From.y + fShare * (v3Spot.y - v3From.y),
++                0.0f);
++            float fBy = fKick + fTime;
++            float fChance;
++            OpponentArrival arrival = { pOpponent, 99.0f, 99.0f, false };
++            const char* szWho = NULL;
++            if (i >= 5 || fTime < sPassNoPickupTime)
++            {
++                cPlayer* pBody = pBlockMate != NULL ? (cPlayer*)pBlockMate
++                    : pOpponent != NULL             ? (cPlayer*)pOpponent
++                                                    : (cPlayer*)pGoalie;
++                nlVector3 v3Block = pBlockItem != NULL ? pBlockItem->m_v3Position : pBody->m_DetChar.m_v3Position;
++                if (pBlockItem == NULL)
++                {
++                    float fAt = pBlockMate != NULL ? fKick + fTime : fTime;
++                    float fMoveX = fAt * pBody->m_DetChar.m_v3Velocity.x;
++                    float fMoveY = fAt * pBody->m_DetChar.m_v3Velocity.y;
++                    if (pBlockMate == NULL)
++                    {
++                        float fTouch = GetCarrierWidth(pPasser)
++                            + (pGoalie != NULL ? pGoalie->m_pAvoidableObject->GetRadius()
++                                               : GetCarrierWidth((cFielder*)pBody));
++                        float fFromX = v3Block.x - v3From.x;
++                        float fFromY = v3Block.y - v3From.y;
++                        float fA = fMoveX * fMoveX + fMoveY * fMoveY;
++                        float fB = 2.0f * (fFromX * fMoveX + fFromY * fMoveY);
++                        float fC = fFromX * fFromX + fFromY * fFromY - fTouch * fTouch;
++                        float fDisc = fB * fB - 4.0f * fA * fC;
++                        float fShare = 1.0f;
++                        if (fC <= 0.0f)
++                        {
++                            fShare = 0.0f;
++                        }
++                        else if (fA > 0.0001f && fDisc >= 0.0f)
++                        {
++                            float fFirst = (-fB - nlSqrt(fDisc, true)) / (2.0f * fA);
++                            fShare = fFirst >= 0.0f && fFirst < 1.0f ? fFirst : 1.0f;
++                        }
++                        fMoveX *= fShare;
++                        fMoveY *= fShare;
++                    }
++                    v3Block.x += fMoveX;
++                    v3Block.y += fMoveY;
++                }
++                v3Block.z = 0.0f;
++                float fBody = pBlockItem != NULL ? pBlockItem->GetRadius()
++                    : pGoalie != NULL           ? pGoalie->m_pAvoidableObject->GetRadius()
++                                                : GetCarrierWidth((cFielder*)pBody);
++                if (GetCarrierDistance(v3Point, v3Block) - fBallRadius - fBody > 0.0f)
++                {
++                    continue;
++                }
++                if (pBlockMate != NULL)
++                {
++                    float fAt = fKick + fTime;
++                    float fBlock = fAt <= sPassMateBlockSure ? 1.0f
++                                                             : expf(-(fAt - sPassMateBlockSure) / sPassMateBlockFade);
++                    fMateThrough *= 1.0f - fBlock;
++                    if (fAlong <= fMeetAlong)
++                    {
++                        fMateThroughMeet *= 1.0f - fBlock;
++                    }
++                    if (fBlock > fMateBlockMost)
++                    {
++                        fMateBlockMost = fBlock;
++                        pMateBlock = pBlockMate;
++                        fMateBlockAt = fAt;
++                        v3MateBlockPoint = v3Point;
++                    }
++                    break;
++                }
++                fChance = pBlockItem != NULL ? sPassBlocked : sPassBodyBlocked;
++            }
++            else if (pGoalie != NULL)
++            {
++                const nlVector3& v3Goalie = pGoalie->m_DetChar.m_v3Position;
++                float fGap = GetCarrierDistance(v3Point, v3Goalie) - pGoalie->m_pAvoidableObject->GetRadius()
++                    - sPassBallWidth - sGoalieInterceptReach;
++                if (GetCarrierDistance(v3Point, v3Goalie) >= GetCarrierDistance(v3Point, v3Spot))
++                {
++                    continue;
++                }
++                arrival.fFast = (fGap > 0.0f ? fGap : 0.0f) / sGoalieInterceptSpeed;
++                arrival.fSlow = arrival.fFast + sEvGoalieWindow;
++                fChance = EvArrivalChance(fBy, arrival.fFast, arrival.fSlow);
++            }
++            else
++            {
++                arrival = GetOpponentArrival(sPassBallWidth, pOpponent, v3Point, v3Zero, OPPONENT_REACH_BALL, fBy, fKick,
++                    NULL, fBy);
++                fChance = EvChance(arrival, fBy);
++                if (fChance < fLane)
++                {
++                    szWho = GetOpponentReaction(pOpponent, v3Point).szWho;
++                }
++            }
++            if (fAlong <= fMeetAlong && fChance < fMeetLane)
++            {
++                fMeetLane = fChance;
++                v3MeetPoint = v3Point;
++            }
++            if (fChance < fLane)
++            {
++                fLane = fChance;
++                laneArrival = arrival;
++                szLaneWho = szWho;
++                fInterceptAt = fBy;
++                v3InterceptPoint = v3Point;
++                pInterceptor = pGoalie != NULL ? (cPlayer*)pGoalie
++                    : pOpponent != NULL        ? (cPlayer*)pOpponent
++                                               : (cPlayer*)pBlockMate;
++            }
++            if (fChance < 0.01f)
++            {
++                break;
++            }
++        }
++    }
++    pRating->fLane = fLane;
++    pRating->laneArrival = laneArrival;
++    pRating->szLaneWho = szLaneWho;
++    pRating->fInterceptAt = fInterceptAt;
++    pRating->v3InterceptPoint = v3InterceptPoint;
++    pRating->pInterceptor = pInterceptor;
++    pRating->fMeetLane = fMeetLane;
++    pRating->v3MeetPoint = v3MeetPoint;
++    pRating->fMateThroughMeet = fMateThroughMeet;
++    pRating->fMateThrough = fMateThrough;
++    pRating->pMateBlock = pMateBlock;
++    pRating->fMateBlockAt = fMateBlockAt;
++    pRating->v3MateBlockPoint = v3MateBlockPoint;
++
++    pRating->fLag = bLob ? sPassLobLag : sPassGroundLag;
++    pRating->fHit = GetCarrierEarliestHit(pMate, v3Spot, v3Zero, true, NULL, 0, &pRating->hit, pRating->szHit,
++        sizeof(pRating->szHit), fContact, fKick, fContact + pRating->fLag);
++    pRating->bBackslide = bBackslide;
++    pRating->v3SlideEnd = v3SlideEnd;
++    pRating->fSlideEnd = fSlideEnd;
++    pRating->fBackslideHit = 99.0f;
++    pRating->fBackslideKeep = 1.0f;
++    if (bBackslide)
++    {
++        CarrierHit endHit;
++        pRating->fBackslideHit
++            = GetCarrierEarliestHit(pMate, v3SlideEnd, v3Zero, true, NULL, 0, &endHit, NULL, 0, fSlideEnd, fKick,
++                  fSlideEnd)
++            - fSlideEnd;
++        pRating->fBackslideKeep = EvChance(endHit, fSlideEnd);
++    }
++    JudgePassRun(pMate, v3From, pRating);
++}
+ 
+ // Steers the pilot straight toward a direction, without the game's avoidance
+ // or smoothing, as a human would.
+@@ -2958,6 +3571,28 @@ float EvPressure(float fHit)
+     return 1.0f - EvRamp(fHit, 0.0f, sEvPressureFree);
+ }
+ 
++// A receiver's deke against a tackle on his run on.
++static float GetPilotReceiverAnswer(cFielder* pReceiver, float fCharge, float fAct, float fRunFree,
++    float fDekeBack = -1.0f)
++{
++    PilotThreat threat;
++    threat.pOpponent = pReceiver;
++    threat.pItem = NULL;
++    threat.bGoalie = false;
++    threat.bHoming = false;
++    float fLead;
++    float fAnswer = GetPilotDekeAnswer(pReceiver, threat, fCharge, &fLead);
++    float fBack = fDekeBack >= 0.0f ? fDekeBack
++        : IsCarrierDekeReady(pReceiver)  ? 0.0f
++                                         : pReceiver->mtPostDekeTimer.GetSeconds();
++    if (fAnswer <= 0.0f || fRunFree - FixedUpdateTask::GetPhysicsUpdateTick() <= fLead
++        || fBack > fAct + fRunFree - fLead)
++    {
++        return 0.0f;
++    }
++    return fAnswer;
++}
++
+ float EvAnswers(const PilotSituation& s, const PilotThreat& threat, bool bDekeUsed)
+ {
+     cFielder* pFielder = s.pFielder;
+@@ -3339,6 +3974,35 @@ void SetPilotOptionWhy(PilotOption* pOption, const char* format, ...)
+     va_end(args);
+ }
+ 
++// Each side's rated passes: ground and lob per teammate.
++struct PilotPassCache
++{
++    int nFrame;
++    PilotPassRating aRatings[4][2];
++    bool abRated[4][2];
++};
++static PilotPassCache sPilotPassCache[2];
++
++static void ResetPilotPassCache(int nSide)
++{
++    PilotPassCache& cache = sPilotPassCache[nSide & 1];
++    cache.nFrame = -1;
++    for (int i = 0; i < 4; i++)
++    {
++        cache.abRated[i][0] = false;
++        cache.abRated[i][1] = false;
++    }
++}
++
++// A teammate who can take a pass.
++static bool CanPilotPassTo(cFielder* pFielder, cFielder* pMate)
++{
++    return pMate != NULL && pMate != pFielder && pMate->CanReceivePass() && !pMate->IsFallenDown();
++}
++
++// The step between the windups judged for a receiver.
++static float sEvReceiveChargeStep = 0.05f;
++
+ // What comes next where he has the ball: the best of dribbling on, a Charge,
+ // passing on, a teleport and Boo's deke.
+ static float sEvTeleportGain = 0.5f;
+@@ -3353,6 +4017,7 @@ struct PilotNow
+     float fEv;
+     int nFrame;
+ };
++static PilotNow sPilotPassNow[2];
+ static PilotNow sPilotTeleportNow[2];
+ 
+ static void SetPilotNow(PilotNow* aNow, cFielder* pFielder, float fEv, int nFrame)
+@@ -3692,8 +4357,377 @@ static float EvPilotKept(float fKeep, float fBest, float fRisk)
+     return fKeep * fBest - (1.0f - fKeep) * fRisk;
+ }
+ 
++// A reception's EV: what he does next where he gets the ball, by the chance
++// that nobody hits him there before he can act, else lost there.
++static float EvPilotReception(cFielder* pReceiver, const nlVector3& v3Spot, float fCharge, float fAct, float fFree,
++    float fKeep, const DribbleTeleport& start, PilotEndRun* pRun, char* szWhy, int nWhySize, float fTeleportGate = -1.0f)
++{
++    PilotEnd end;
++    end.v3Spot = v3Spot;
++    end.fArrive = fAct;
++    end.aFacing = start.aMove;
++    end.fHit = fFree;
++    end.fAnswers = fFree < 90.0f ? GetPilotReceiverAnswer(pReceiver, fCharge, fAct, fFree) : 0.0f;
++    end.fGoalie = 99.0f;
++    end.fSpeed = start.fSpeed;
++    end.aMove = start.aMove;
++    end.fCharge = fCharge;
++    end.fFree = fFree;
++    end.fDekeBack = pReceiver->mtPostDekeTimer.GetSeconds();
++    end.fTeleportGate = fTeleportGate;
++    end.bStart = true;
++    end.start = start;
++    if (pRun != NULL)
++    {
++        end.run = *pRun;
++    }
++    PilotEndParts parts;
++    float fBest = EvPilotEnd(pReceiver, end, &parts);
++    if (pRun != NULL)
++    {
++        *pRun = end.run;
++    }
++    float fEv = EvPilotKept(fKeep, fBest, parts.fRisk);
++    if (szWhy != NULL)
++    {
++        char szNext[200];
++        DescribePilotNext(parts.next, szNext, sizeof(szNext));
++        char szLag[48];
++        szLag[0] = '\0';
++        if (parts.fLag > 0.0f)
++        {
++            snprintf(szLag, sizeof(szLag), ", his start from %.1f/s %.2f s", start.fSpeed, parts.fLag);
++        }
++        char szRun[140];
++        DescribePilotEndRun(end, parts, szRun, sizeof(szRun));
++        snprintf(szWhy, nWhySize, "keep %.2f (free %.2f s) x %s%s%s - risk %.3f = %+.3f%s", fKeep,
++            fFree < 9.0f ? fFree : 9.0f, szNext, parts.fAnswers > 0.0f ? " (dribbling on with his deke)" : "", szLag,
++            parts.fRisk, fEv, szRun);
++    }
++    return fEv;
++}
++
++// A rated pass's EV: the receiver's best option where he gets the ball, else
++// lost where it is intercepted.
++static float EvPassRating(cFielder* pPasser, const PilotPassRating& rating, float fCharge, char* szWhy, int nWhySize)
++{
++    cFielder* pMate = rating.pMate;
++    float fAfter = AddPassCharge(pPasser, fCharge);
++    const nlVector3& v3Spot = rating.v3Spot;
++    float fHitArrive = rating.fHit >= 90.0f ? 99.0f : rating.fHit - rating.fContact;
++    float fShot = EvShot(pMate, v3Spot, CapBallCharge(fAfter + GetShotChargeGain(pMate)), true, 0.0f, 0.0f);
++    float fShotKeep = EvChance(rating.hit, rating.fContact);
++    float fOneTimer = fShotKeep * fShot - (1.0f - fShotKeep) * EvRisk(pMate, v3Spot);
++    float fRelay = EvPilotRelay(pMate, v3Spot, fAfter, rating.fContact);
++    float fTouchKeep = EvChance(rating.hit, rating.fContact + sPassReleaseTime);
++    float fOneTouch = fTouchKeep * fRelay - (1.0f - fTouchKeep) * EvRisk(pMate, v3Spot);
++    float fFree = rating.fHit >= 90.0f ? 99.0f : rating.fHit - rating.fContact - rating.fLag;
++    float fKeep = EvChance(rating.hit, rating.fContact + rating.fLag);
++    char szReception[420];
++    PilotEndRun run = rating.run;
++    float fReception = EvPilotReception(pMate, v3Spot, fAfter, rating.fContact + rating.fLag, fFree, fKeep, rating.runStart,
++        &run, szWhy != NULL ? szReception : NULL, sizeof(szReception), sEvPassTeleportGate);
++    float fSlide = -99.0f;
++    if (rating.bBackslide)
++    {
++        PilotEndRun slideRun = rating.slideRun;
++        fSlide = EvPilotReception(pMate, rating.v3SlideEnd, fAfter, rating.fSlideEnd, rating.fBackslideHit,
++            rating.fBackslideKeep, rating.slideStart, &slideRun, NULL, 0, sEvPassTeleportGate);
++    }
++    float fBest = fOneTimer;
++    const char* pFollow = "a one-timer";
++    if (fOneTouch > fBest)
++    {
++        fBest = fOneTouch;
++        pFollow = "a one-touch pass";
++    }
++    if (fReception > fBest)
++    {
++        fBest = fReception;
++        pFollow = "the reception";
++    }
++    float fLaneChance = rating.fLane;
++    float fArriveChance = fLaneChance * rating.fMateThrough;
++    const nlVector3& v3Lost = rating.pMateBlock != NULL && 1.0f - rating.fMateThrough > 1.0f - fLaneChance
++        ? rating.v3MateBlockPoint
++        : rating.v3InterceptPoint;
++    float fRisk = EvRisk(pMate, v3Lost);
++    float fEv = fArriveChance * fBest - (1.0f - fArriveChance) * fRisk;
++    float fSlideEv = -99.0f;
++    float fSlideChance = 0.0f;
++    if (rating.bBackslide)
++    {
++        float fMeetChance = rating.fMeetLane;
++        fSlideChance = fMeetChance * rating.fMateThroughMeet;
++        const nlVector3& v3SlideLost = rating.pMateBlock != NULL && 1.0f - rating.fMateThroughMeet > 1.0f - fMeetChance
++            ? rating.v3MateBlockPoint
++            : rating.v3MeetPoint;
++        float fSlideRisk = EvRisk(pMate, v3SlideLost);
++        fSlideEv = fSlideChance * fSlide - (1.0f - fSlideChance) * fSlideRisk;
++        if (fSlideEv > fEv)
++        {
++            fEv = fSlideEv;
++            fBest = fSlide;
++            fRisk = fSlideRisk;
++            pFollow = "a backslide";
++        }
++    }
++    char szMates[128] = "";
++    if (rating.pMateBlock != NULL)
++    {
++        snprintf(szMates, sizeof(szMates), ", teammates in its way: through %.2f (the first %s at %.2f s)",
++            rating.fMateThrough, GetCarrierLabel(rating.pMateBlock), rating.fMateBlockAt);
++    }
++    if (rating.bTooClose)
++    {
++        fEv = -EvRisk(pMate, v3Spot);
++        if (szWhy != NULL)
++        {
++            snprintf(szWhy, nWhySize, "%s %s %+.3f: too close, the ball reaches him %.2f s after the kick, before it "
++                "can be taken (%.2f s), lost there", GetCarrierLabel(pMate), rating.bLob ? "lob" : "ground", fEv,
++                rating.fFlight, sPassNoPickupTime);
++        }
++        return fEv;
++    }
++    if (szWhy != NULL)
++    {
++        char szLane[160];
++        szLane[0] = '\0';
++        const OpponentArrival& arrival = rating.laneArrival;
++        if (rating.pInterceptor != NULL && arrival.fFast >= 90.0f)
++        {
++            snprintf(szLane, sizeof(szLane), " by %s (in its way)", GetCarrierLabel(rating.pInterceptor));
++        }
++        else if (rating.pInterceptor != NULL && arrival.bUnderWay)
++        {
++            snprintf(szLane, sizeof(szLane), " by %s (under way: there in %.2f s, the ball in %.2f s)",
++                GetCarrierLabel(rating.pInterceptor), arrival.fFast, rating.fInterceptAt);
++        }
++        else if (rating.pInterceptor != NULL && arrival.fSlow >= 90.0f)
++        {
++            snprintf(szLane, sizeof(szLane), " by %s (%s: there in %.2f s at his quickest, the ball in %.2f s)",
++                GetCarrierLabel(rating.pInterceptor), rating.szLaneWho != NULL ? rating.szLaneWho : "the goalie",
++                arrival.fFast, rating.fInterceptAt);
++        }
++        else if (rating.pInterceptor != NULL)
++        {
++            snprintf(szLane, sizeof(szLane), " by %s (%s: there in %.2f-%.2f s, the ball in %.2f s)",
++                GetCarrierLabel(rating.pInterceptor), rating.szLaneWho != NULL ? rating.szLaneWho : "the goalie",
++                arrival.fFast, arrival.fSlow, rating.fInterceptAt);
++        }
++        snprintf(szWhy, nWhySize,
++            "%s %s %+.3f: lane %.2f%s%s, receiver hit %.2f s %s the arrival (the first hit %s) -> %s %+.3f "
++            "(one-timer %+.3f [keep %.2f x shot %+.3f], one-touch pass %+.3f [keep %.2f x pass on %+.3f], reception "
++            "%+.3f [%s]%s), else risk %.3f; at (%.1f, %.1f) in "
++            "%.2f s, charge %.1f -> %.1f",
++            GetCarrierLabel(pMate), rating.bLob ? "lob" : "ground", fEv,
++            rating.fLane, szLane, szMates, fHitArrive < 0.0f ? -fHitArrive : (fHitArrive < 9.0f ? fHitArrive : 9.0f),
++            fHitArrive < 0.0f ? "before" : "after", rating.szHit,
++            pFollow, fBest, fOneTimer, fShotKeep, fShot, fOneTouch, fTouchKeep, fRelay, fReception, szReception,
++            rating.bBackslide ? ", backslide" : "", fRisk, v3Spot.x, v3Spot.y, rating.fContact, fCharge, fAfter);
++        if (rating.bBackslide)
++        {
++            int nLength = (int)strlen(szWhy);
++            snprintf(szWhy + nLength, nWhySize - nLength,
++                " (backslide %+.3f: its lane to the meeting %.2f, through %.2f, arrives %.2f: %+.3f)", fSlide,
++                rating.fMeetLane, rating.fMateThroughMeet, fSlideChance, fSlideEv);
++        }
++    }
++    return fEv;
++}
++
++// Rates passes to every teammate from a spot: a ground pass, and a lob when
++// the ground pass is in danger or the receiver shoots well.
++static void RatePilotPasses(cFielder* pFielder, const nlVector3& v3From, float fDelay, bool bFromVolley,
++    PilotPassCache* pCache)
++{
++    NightmareTime time(NM_TIME_EV_PASS);
++    pCache->nFrame = GetFixedUpdateTask()->GetFrame();
++    for (int i = 0; i < 4; i++)
++    {
++        cFielder* pMate = pFielder->m_pTeam->GetFielder(i);
++        pCache->abRated[i][0] = false;
++        pCache->abRated[i][1] = false;
++        if (!CanPilotPassTo(pFielder, pMate))
++        {
++            continue;
++        }
++        RatePilotPassTo(pFielder, v3From, fDelay, pMate, false, bFromVolley, &pCache->aRatings[i][0]);
++        pCache->abRated[i][0] = true;
++        if (pCache->aRatings[i][0].fLane < 1.0f - sEvQuickestShare || pCache->aRatings[i][0].fMateThrough < 1.0f
++            || GetCarrierShooter(pMate) == 2)
++        {
++            RatePilotPassTo(pFielder, v3From, fDelay, pMate, true, bFromVolley, &pCache->aRatings[i][1]);
++            pCache->abRated[i][1] = true;
++        }
++    }
++}
++
++// The best pass in the cache and its EV (-99: none).
++static float GetPilotBestPass(cFielder* pFielder, const PilotPassCache& cache, float fCharge, int* pMate, bool* pLob,
++    char* szWhy, int nWhySize, char* szAll, int nAllSize)
++{
++    float fBest = -99.0f;
++    int nBestMate = -1;
++    int nBestLob = 0;
++    int nAll = 0;
++    if (szAll != NULL)
++    {
++        szAll[0] = '\0';
++    }
++    for (int i = 0; i < 4; i++)
++    {
++        for (int j = 0; j < 2; j++)
++        {
++            if (!cache.abRated[i][j])
++            {
++                continue;
++            }
++            char szOne[1100];
++            float fEv = EvPassRating(pFielder, cache.aRatings[i][j], fCharge, szAll != NULL ? szOne : NULL, sizeof(szOne));
++            if (szAll != NULL)
++            {
++                AppendDribbleText(szAll, nAllSize, &nAll, "%s%s", nAll > 0 ? "; " : "", szOne);
++            }
++            if (fEv > fBest)
++            {
++                fBest = fEv;
++                nBestMate = i;
++                nBestLob = j;
++            }
++        }
++    }
++    if (pMate != NULL)
++    {
++        *pMate = nBestMate;
++    }
++    if (pLob != NULL)
++    {
++        *pLob = nBestLob == 1;
++    }
++    if (szWhy != NULL)
++    {
++        szWhy[0] = '\0';
++        if (nBestMate >= 0)
++        {
++            EvPassRating(pFielder, cache.aRatings[nBestMate][nBestLob], fCharge, szWhy, nWhySize);
++        }
++    }
++    return fBest;
++}
++
++bool ChoosePilotPass(cFielder* pPasser, const nlVector3& v3From, float fDelay, bool bFromVolley, PilotPassPick* pPick)
++{
++    static PilotPassCache sCache;
++    RatePilotPasses(pPasser, v3From, fDelay, bFromVolley, &sCache);
++    int nMate = -1;
++    bool bLob = false;
++    pPick->fEv = GetPilotBestPass(pPasser, sCache, GetBallChargeValue(g_pBall, 0), &nMate, &bLob, pPick->szWhy,
++        sizeof(pPick->szWhy), pPick->szAll, sizeof(pPick->szAll));
++    pPick->pTarget = nMate >= 0 ? sCache.aRatings[nMate][bLob ? 1 : 0].pMate : NULL;
++    pPick->bLob = bLob;
++    return pPick->pTarget != NULL;
++}
++
+ // The evaluators of the actions with the ball (PilotValue.h).
+ 
++// Pass: the best pass to a teammate, rated every few ticks and at once under threat.
++class PilotPassEvaluator : public PilotEvaluator
++{
++public:
++    virtual int GetAction() const { return PILOT_ACTION_PASS; }
++    virtual const char* GetName() const { return "Pass"; }
++
++    virtual bool IsPossible(const PilotSituation& s, const char** ppWhyNot)
++    {
++        if (s.pReceive != NULL)
++        {
++            return IsPilotOneTouchPassPossible(s, ppWhyNot);
++        }
++        cFielder* pFielder = s.pFielder;
++        int nAction = pFielder->m_eActionState;
++        if (pFielder->m_pBall == NULL
++            || (nAction != ACTION_RUNNING_WB && nAction != ACTION_NEED_ACTION && nAction != ACTION_SHOT_WINDUP))
++        {
++            *ppWhyNot = "not able to pass now";
++            return false;
++        }
++        for (int i = 0; i < 4; i++)
++        {
++            if (CanPilotPassTo(pFielder, pFielder->m_pTeam->GetFielder(i)))
++            {
++                return true;
++            }
++        }
++        *ppWhyNot = "no teammate can take a pass";
++        return false;
++    }
++
++    virtual void Evaluate(const PilotSituation& s, PilotOption* pOption)
++    {
++        if (s.pReceive != NULL)
++        {
++            EvalPilotOneTouchPass(s, pOption);
++            return;
++        }
++        cFielder* pFielder = s.pFielder;
++        PilotPassCache& cache = sPilotPassCache[pFielder->m_pTeam->m_nSide & 1];
++        int nSince = s.nFrame - cache.nFrame;
++        bool bNear = s.bThreat && s.threat.fContact < sEvThreatNear;
++        bool bDue = cache.nFrame < 0 || nSince < 0 || nSince >= sEvPassRecheckTicks + s.nLevelsBelowTop
++            || (bNear && nSince > 0);
++        if (bDue && !bNear && cache.nFrame >= 0 && nSince >= 0 && s.pView != NULL && s.pView->bJudged)
++        {
++            bDue = false;
++        }
++        static char szAll[5000];
++        szAll[0] = '\0';
++        if (bDue)
++        {
++            RatePilotPasses(pFielder, pFielder->m_DetChar.m_v3Position, 0.0f, false, &cache);
++        }
++        Value(s, cache, pOption, bDue ? szAll : NULL);
++        if (szAll[0] != '\0')
++        {
++            PilotDetail(pFielder, "passes (rated now): %s", szAll);
++        }
++    }
++
++    // Rates all passes again before an earlier tick's choice starts.
++    virtual bool Confirm(const PilotSituation& s, PilotOption* pOption)
++    {
++        cFielder* pFielder = s.pFielder;
++        PilotPassCache& cache = sPilotPassCache[pFielder->m_pTeam->m_nSide & 1];
++        if (s.pReceive != NULL || cache.nFrame == s.nFrame)
++        {
++            return true;
++        }
++        RatePilotPasses(pFielder, pFielder->m_DetChar.m_v3Position, 0.0f, false, &cache);
++        static char szAll[5000];
++        Value(s, cache, pOption, szAll);
++        PilotDetail(pFielder, "passes (rated again before the pass): %s", szAll);
++        return pOption->pTarget != NULL;
++    }
++
++private:
++    static void Value(const PilotSituation& s, const PilotPassCache& cache, PilotOption* pOption, char* szAll)
++    {
++        int nMate = -1;
++        bool bLob = false;
++        pOption->fEv = GetPilotBestPass(s.pFielder, cache, s.fCharge, &nMate, &bLob, pOption->szWhy,
++            sizeof(pOption->szWhy), szAll, szAll != NULL ? 5000 : 0);
++        SetPilotPassNow(s.pFielder, pOption->fEv, cache.nFrame);
++        pOption->eState = PILOT_PASS;
++        pOption->pTarget = nMate >= 0 ? cache.aRatings[nMate][bLob ? 1 : 0].pMate : NULL;
++        pOption->bLob = bLob;
++        if (pOption->pTarget == NULL)
++        {
++            pOption->bPossible = false;
++            pOption->pNotPossible = "no teammate rated";
++            pOption->fEv = -99.0f;
++        }
++    }
++};
+ 
+ // When the Dribble must give way to another action before a tackle or item hits.
+ static float GetPilotLastMoment(const PilotSituation& s, const PilotThreat& threat)
+@@ -3866,6 +4900,8 @@ static bool IsPilotOpponentsHalf(cFielder* pFielder, const nlVector3& v3Spot)
+ }
+ 
+ 
++
++static PilotPassEvaluator sPilotPassEvaluator;
+ // The first hit on a spot, for the backslide.
+ static float GetBackslideHit(cFielder* pFielder, const nlVector3& v3Spot, cFielder* const* apIgnore, int nIgnore,
+     cFielder** ppThreat)
+@@ -4506,6 +5542,128 @@ public:
+     }
+ };
+ 
++// Picks the pass's target again on the tick before the kick.
++static void RetargetPilotLooseBallPass(cFielder* pFielder);
++static void RetargetPilotPass(cFielder* pFielder)
++{
++    cPN_SAnimController* pAnim = pFielder->m_pCurrentAnimController;
++    if (pFielder->m_eActionState != ACTION_PASS || pFielder->m_pBall == NULL || pFielder->m_pPassTarget == NULL
++        || pAnim == NULL || pAnim->m_pSAnim == NULL || pAnim->m_pSAnim->m_nNumKeys <= 0)
++    {
++        return;
++    }
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    float fPlayback = pAnim->m_fPlaybackSpeedScale > 0.01f ? pAnim->m_fPlaybackSpeedScale : 1.0f;
++    float fKick = 1.0f / (float)pAnim->m_pSAnim->m_nNumKeys;
++    float fLeft = (fKick - pAnim->get_fTime()) * pAnim->m_pSAnim->GetDuration() / fPlayback;
++    if (fLeft <= 0.0f || fLeft > fTick + 0.001f)
++    {
++        return;
++    }
++    static PilotPassPick sPick[2];
++    PilotPassPick& pick = sPick[pFielder->m_pTeam->m_nSide & 1];
++    if (!ChoosePilotPass(pFielder, pFielder->m_DetChar.m_v3Position, fLeft, false, &pick))
++    {
++        return;
++    }
++    cPlayer* pOld = pFielder->m_pPassTarget;
++    bool bOldLob = pFielder->bIsModified;
++    pFielder->m_pPassTarget = pick.pTarget;
++    pFielder->bIsModified = pick.bLob;
++    bool bChanged = pick.pTarget != pOld || pick.bLob != bOldLob;
++    char szOld[64];
++    snprintf(szOld, sizeof(szOld), "%s", GetCarrierLabel(pOld));
++    CarrierLogDetail(pick.szAll, "%s: Pass: at its last tick (the kick in %.2f s): %s %s %s %+.3f (chosen before: %s %s): %s",
++        GetCarrierLabel(pFielder), fLeft, bChanged ? "changed to" : "kept", GetCarrierLabel(pick.pTarget),
++        pick.bLob ? "lobbed" : "on the ground", pick.fEv, szOld, bOldLob ? "lobbed" : "on the ground", pick.szWhy);
++}
++
++// Pass: passes to the chosen target, else to the game's best target.
++class PilotPass : public PilotState
++{
++public:
++    PilotPass()
++        : mbOneTouch(false)
++    {
++    }
++
++    virtual const char* GetName() const { return "Pass"; }
++
++    virtual bool Enter(cFielder* pFielder, const PilotNext& next)
++    {
++        cPlayer* pTarget = next.pTarget != NULL ? next.pTarget : ChooseCarrierPassTarget(pFielder);
++        if (pTarget == NULL)
++        {
++            return false;
++        }
++        mbOneTouch = false;
++        DesireReceivePass* pReceive = GetPilotReception(pFielder);
++        if (pReceive != NULL)
++        {
++            if (!pReceive->CanPilotRequestOneTouch())
++            {
++                return false;
++            }
++            pReceive->RequestOneTouchPass(next.bLob, pTarget);
++            if (!pReceive->HasPilotOneTouch() || pReceive->IsOneTouchShot())
++            {
++                return false;
++            }
++            mbOneTouch = true;
++            PilotNote(pFielder, "a one-touch pass %s to %s at the contact in %.2f s, %.1f away, charge %.1f -> %.1f",
++                next.bLob ? "lobbed" : "on the ground", GetCarrierLabel(pTarget),
++                g_pBall->m_tPassTargetTimer.GetSeconds(),
++                GetCarrierDistance(pReceive->GetBallContactPosition(), pTarget->m_DetChar.m_v3Position),
++                GetBallChargeValue(g_pBall, 0), GetBallChargeAfterPass(pFielder));
++            return true;
++        }
++        bool bLoose = g_pBall->m_pOwner != pFielder;
++        if (bLoose)
++        {
++            if (pTarget->m_eClassType != FIELDER)
++            {
++                return false;
++            }
++            pFielder->InitActionLooseBallPass((cFielder*)pTarget, next.bLob);
++            if (pFielder->m_eActionState != ACTION_LOOSE_BALL_PASS)
++            {
++                return false;
++            }
++        }
++        else if (pFielder->m_pBall == NULL || !pFielder->InitActionPass(pTarget, next.bLob, 0, false)
++            || pFielder->m_eActionState != ACTION_PASS)
++        {
++            return false;
++        }
++        PilotNote(pFielder, "%s%s to %s, %.1f away, charge %.1f -> %.1f", bLoose ? "the loose ball " : "",
++            next.bLob ? "lobbed" : "on the ground", GetCarrierLabel(pTarget),
++            GetCarrierDistance(pFielder->m_DetChar.m_v3Position, pTarget->m_DetChar.m_v3Position),
++            GetBallChargeValue(g_pBall, 0), GetBallChargeAfterPass(pFielder));
++        return true;
++    }
++
++    virtual bool Update(cFielder* pFielder, float, PilotNext* pNext)
++    {
++        if (pFielder->m_pBall == NULL
++            || (pFielder->m_eActionState != ACTION_RUNNING_WB && pFielder->m_eActionState != ACTION_NEED_ACTION))
++        {
++            return false;
++        }
++        pNext->eState = PILOT_DRIBBLE;
++        pNext->pReason = "the pass did not go";
++        return true;
++    }
++
++    virtual void Reset() { mbOneTouch = false; }
++    // A one-touch pass keeps control until the contact.
++    virtual bool HoldsLooseBall(cFielder* pFielder) const
++    {
++        return mbOneTouch && GetPilotReception(pFielder) != NULL;
++    }
++
++private:
++    bool mbOneTouch;
++};
+ 
+ // The original desire the pilot hands its next action to, or -1.
+ static int snPilotDesireChange[2] = { -1, -1 };
+@@ -4521,6 +5679,7 @@ struct PilotMemory
+ };
+ static PilotMemory sPilotMemory[2] = { { -1, PILOT_NONE, 0, PILOT_NONE }, { -1, PILOT_NONE, 0, PILOT_NONE } };
+ static PilotDribble sPilotDribble[2];
++static PilotPass sPilotPass[2];
+ 
+ static PilotState* GetPilotState(int nSide, ePilotState eState)
+ {

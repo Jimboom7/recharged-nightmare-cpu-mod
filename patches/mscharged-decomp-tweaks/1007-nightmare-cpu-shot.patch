@@ -1,0 +1,1416 @@
+Subject: Nightmare CPU: Shoot and Charge
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+The pilot's Shoot and Charge (1003): tap or charged, aimed by the goalie's
+position; a sure shot when the game's own save search finds no save in
+time; a lob by the game's chip chance; the ball's charge after a shot or a
+windup. Their evaluators and states, and the traces at the goalie.
+
+diff --git a/include/Game/AI/Pilot.h b/include/Game/AI/Pilot.h
+index 02f5b622c7c4..e23d7cf3937f 100644
+--- a/include/Game/AI/Pilot.h
++++ b/include/Game/AI/Pilot.h
+@@ -115,8 +115,15 @@ struct PilotPassPick
+     char szAll[5000];
+ };
+ bool ChoosePilotPass(cFielder* pPasser, const nlVector3& v3From, float fDelay, bool bFromVolley, PilotPassPick* pPick);
++// Whether the goalie surely covers the aimed half of the goal.
++bool IsPilotShotCovered(cFielder* pFielder, float fAim);
+ // Logs a pass's real lead spot against the predicted one.
+ void DescribePilotPassSpot(cFielder* pMate, bool bLob, const nlVector3& v3Actual, char* szText, int nSize);
++// The ball's charge after a shot released now.
++float GetBallChargeAfterShot(cFielder* pFielder);
++// The aim of the pilot's next shot (-1 or 1), set by the Shoot and taken once.
++void SetPilotShotAim(cFielder* pFielder, float fAim);
++bool TakePilotShotAim(cFielder* pFielder, float* pAim);
+ // The chance that nothing hits him standing on a spot until fBy.
+ float GetPilotSpotChance(cFielder* pFielder, const nlVector3& v3Spot, float fReactFrom, float fBy, char* szWhat,
+     int nWhatSize);
+diff --git a/include/Game/AI/PilotValue.h b/include/Game/AI/PilotValue.h
+index fce16ae33ea3..bb60d5ac744b 100644
+--- a/include/Game/AI/PilotValue.h
++++ b/include/Game/AI/PilotValue.h
+@@ -158,6 +158,9 @@ float EvSituation(cFielder* pCarrier, const nlVector3& v3Spot, float fHit, float
+     float fArrive = -1.0f, unsigned short aFacing = 0, float* pOpen = NULL);
+ // A value arriving by the lane's and the receiver's chance, else lost.
+ float EvInterception(float fLane, float fReceiver, float fValue, float fRisk);
++// A shot's EV as a prediction, without the sure shot and the lob.
++float EvShot(cFielder* pShooter, const nlVector3& v3Spot, float fChargeAfterShot, bool bOneTimer, float fWindup,
++    float fAim);
+ // An option's terms and reason, for the logs.
+ void AddPilotEvTerm(PilotOption* pOption, const char* pName, float fValue);
+ void SetPilotOptionWhy(PilotOption* pOption, const char* format, ...);
+diff --git a/src/Game/AI/DesireRunToNet.cpp b/src/Game/AI/DesireRunToNet.cpp
+index d8560d9f1ba7..a20ad859a8b1 100644
+--- a/src/Game/AI/DesireRunToNet.cpp
++++ b/src/Game/AI/DesireRunToNet.cpp
+@@ -199,11 +199,24 @@ static float sDangerLatePerLevel = 0.02f;
+ static const float sPassReleaseTime = 0.1f;
+ // The ball cannot be taken this long after a pass.
+ static const float sPassNoPickupTime = 0.1f;
++
++// Shot: style x ball charge x shooter x goal distance x cover + item; a miss
++// costs the ball. The style factors:
++static float sEvShotOneTimer = 0.6f;
++static float sEvShotOther = 0.7f;
++// The item for a full windup, the shooter floor and the cover factor.
++static float sEvShotItem = 0.1f;
++static float sEvShotShooterFloor = 0.25f;
++static float sEvShotCovered = 0.3f;
+ static float sEvOwnHalfShotOn = 5.0f;
+ static float sEvRangeStrong = 20.6f;
+ static float sEvRangeMedium = 18.0f;
+ static float sEvRangeWeak = 12.0f;
+ static float sEvRangeFade = 4.0f;
++// A sure shot: the goalie has no save that reaches the ball.
++static float sEvShotSure = 0.9f;
++// A lob: the game's own chance of a chip, scaled to this at its best.
++static float sEvLobBest = 0.2f;
+ // Position: the value of a spot near his trick zones (fast characters) or
+ // within his shooting range, falling with the distance and scaled by his speed.
+ static float sEvPositionMax = 0.25f;
+@@ -247,6 +260,8 @@ static float sEvNoisePerLevel = 0.0f;
+ // Passes are rated every few ticks, and at once when a threat comes this close.
+ static int sEvPassRecheckTicks = 3;
+ static float sEvThreatNear = 0.7f;
++// The windup is released at the latest this long before the meter's end.
++static float sChargeEndMargin = 0.05f;
+ 
+ static float GetCarrierSeconds(int nFrames)
+ {
+@@ -2757,12 +2772,88 @@ static cPlayer* ChooseCarrierPassTarget(cFielder* pFielder)
+     }
+     return pTarget != pFielder ? pTarget : NULL;
+ }
++
++// The shot's side of the goal: the one with more teammates near the goal line
++// for the rebound, else the far side.
++static float sShotAimTeammateRange = 15.0f;
++
++static float ChoosePilotShotAim(cFielder* pFielder, char* szWhy, int nWhySize)
++{
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    const nlVector3& v3Goal = pFielder->m_pTeam->GetOtherNet()->m_v3NetLocation;
++    int nPlus = 0;
++    int nMinus = 0;
++    for (int i = 0; i < 4; i++)
++    {
++        cFielder* pMate = pFielder->m_pTeam->GetFielder(i);
++        if (pMate == NULL || pMate == pFielder || pMate->IsFallenDown()
++            || fabsf(v3Goal.x - pMate->m_DetChar.m_v3Position.x) > sShotAimTeammateRange)
++        {
++            continue;
++        }
++        nPlus += pMate->m_DetChar.m_v3Position.y > v3Goal.y ? 1 : 0;
++        nMinus += pMate->m_DetChar.m_v3Position.y < v3Goal.y ? 1 : 0;
++    }
++    float fAim;
++    const char* pWhy;
++    if (nPlus != nMinus)
++    {
++        fAim = nPlus > nMinus ? 1.0f : -1.0f;
++        pWhy = "more teammates there";
++    }
++    else if (v3Position.y != v3Goal.y)
++    {
++        fAim = v3Position.y > v3Goal.y ? -1.0f : 1.0f;
++        pWhy = "the far side";
++    }
++    else
++    {
++        fAim = pFielder->m_pTeam->GetOtherTeam()->GetGoalie()->m_DetChar.m_v3Position.y > v3Goal.y ? -1.0f : 1.0f;
++        pWhy = "away from the goalie";
++    }
++    snprintf(szWhy, nWhySize, "aims at the %s y side (%s; teammates within %.0f of the goal line: %d on +, %d on -)",
++        fAim < 0.0f ? "-" : "+", pWhy, sShotAimTeammateRange, nPlus, nMinus);
++    return fAim;
++}
++
++// The Shooting values of strong and medium shooters.
++static float sStrongShooting = 0.75f;
++static float sMediumShooting = 0.25f;
+ // A pass leaves the foot this long after it starts.
+ static float sPassKickTime = 0.04f;
++// A full ball.
++static float sFullCharge = 4.0f;
+ extern bool gbUsePassCharging;
+ extern float gMinPlaymakerPassCharge;
+ extern float gMaxPlaymakerPassCharge;
++extern float gMaxBallChargeScale;
++
++static int GetCarrierShooter(cFielder* pFielder)
++{
++    float fShooting = pFielder->GetTweaks()->fShooting;
++    return fShooting >= sStrongShooting ? 2 : fShooting >= sMediumShooting ? 1 : 0;
++}
++
++extern float gShotChargeMin;
++extern float gShotChargeMax;
++
++static float CapBallCharge(float fCharge)
++{
++    float fMax = gMaxBallChargeScale * sFullCharge;
++    return fCharge < fMax ? fCharge : fMax;
++}
+ 
++// The charge a shot adds to the ball.
++static float GetShotChargeGain(cFielder* pFielder)
++{
++    return Interpolate(gShotChargeMin, gShotChargeMax,
++        InterpolateRangeClamped(0.0f, 1.0f, 0.5f, 1.0f, GetPowerRating(pFielder->GetTweaks())));
++}
++
++float GetBallChargeAfterShot(cFielder* pFielder)
++{
++    return CapBallCharge(GetBallChargeValue(g_pBall, 0) + GetShotChargeGain(pFielder));
++}
+ 
+ // The ball's charge after a pass.
+ static float AddPassCharge(cFielder* pFielder, float fCharge)
+@@ -2780,6 +2871,58 @@ static float GetBallChargeAfterPass(cFielder* pFielder)
+     return AddPassCharge(pFielder, GetBallChargeValue(g_pBall, 0));
+ }
+ 
++// The shot leaves the windup this long after its release; the windup charges
++// the ball for this long.
++static float sChargeShotLead = 0.1f;
++static float sChargeWindupTime = 0.45f;
++extern float gShotMeterChargeGainMin;
++extern float gShotMeterChargeGainMax;
++
++// The charge a windup adds to the ball.
++static float GetWindupGain(cFielder* pShooter, float fWindup)
++{
++    float fShare = fWindup > 0.0f ? fWindup / sChargeWindupTime : 0.0f;
++    fShare = fShare < 1.0f ? fShare : 1.0f;
++    return Interpolate(fShare * gShotMeterChargeGainMin, fShare * gShotMeterChargeGainMax,
++        InterpolateRangeClamped(0.0f, 1.0f, 0.5f, 1.0f, GetOffensiveRating(pShooter->GetTweaks())));
++}
++
++// The charge a shot leaves with after a windup.
++static float GetChargeAfterWindupShot(cFielder* pShooter, float fCharge, float fWindup)
++{
++    return CapBallCharge(fCharge + GetShotChargeGain(pShooter) + GetWindupGain(pShooter, fWindup));
++}
++
++// The goalie surely covers the aimed half when his body blocks every line
++// from the ball to it.
++static float sShotCoverWidth = 0.5f;
++static float sShotCoverPostInset = 0.3f;
++static int sShotCoverSteps = 20;
++
++bool IsPilotShotCovered(cFielder* pFielder, float fAim)
++{
++    const nlVector3& v3Ball = g_pBall->m_v3Position;
++    const nlVector3& v3Goal = pFielder->m_pTeam->GetOtherNet()->m_v3NetLocation;
++    Goalie* pGoalie = pFielder->m_pTeam->GetOtherTeam()->GetGoalie();
++    if (pGoalie == NULL)
++    {
++        return false;
++    }
++    const nlVector3& v3Goalie = pGoalie->m_DetChar.m_v3Position;
++    float fHalf = 0.5f * cNet::GetNetWidth();
++    for (int i = 0; i <= sShotCoverSteps; i++)
++    {
++        float fOffset = (fHalf - sShotCoverPostInset) * (1.0f - (float)i / (float)sShotCoverSteps);
++        nlVector3 v3Point;
++        nlVec3Set(v3Point, v3Goal.x, v3Goal.y + fAim * fOffset, 0.0f);
++        if (GetCarrierSegmentDistance(v3Goalie, v3Ball, v3Point) >= sShotCoverWidth)
++        {
++            return false;
++        }
++    }
++    return true;
++}
++
+ // A pass, as the game plays it: its speed and lead spot, the opponents who
+ // could intercept it, the receiver's first hit and his run on. The ground
+ // reception's end lag:
+@@ -3955,6 +4098,652 @@ float EvInterception(float fLane, float fReceiver, float fValue, float fRisk)
+     return fArrive * fValue - (1.0f - fArrive) * fRisk;
+ }
+ 
++// The goalie's save against a shot, as the game judges it at the kick: the
++// pull of a save toward the ball, his body's reach and the time to the kick.
++static float sSaveWarp = 1.5f;
++static float sSaveBody = 0.5f;
++static float sSaveKickTime = 0.1f;
++static float sShotKickHeight = 0.3f;
++// How late the goalie may be: no goal up to sSaveLateNone, sure from sSaveLateSure.
++static float sSaveLateNone = -0.02f;
++static float sSaveLateSure = 0.06f;
++// A ball this close to his body on the ground is stopped whatever his save.
++static float sSaveBodyBlock = 0.8f;
++// The shot's slowing per second, the goalie's movement while he waits for a
++// dive, and the dive's contact time.
++static float sShotDrag = 2.5f;
++static float sSaveMoveSpeed = 8.0f;
++static float sSaveDiveTime = 0.3f;
++// A sure shot needs no hit before its kick within this time.
++static float sSureKickTime = 0.15f;
++// A lob is still low this close to its kick, so the goalie's body stops it.
++static float sLobBodyBlock = 2.0f;
++static float sLobChanceCut = 5.0f;
++extern float gfSavePlaneOffset;
++extern float gChipShotMeterGoaliePositionWeight;
++extern float gChipShotMeterNetOpenWeight;
++extern float gChipShotMeterChargeWeight;
++float GoalConeOpenness(const nlVector3&, const nlVector3&, cFielder*, float, float, float, float, cPlayer*);
++
++struct PilotSaveCheck
++{
++    // The goal's share by how late he is; 0: a save.
++    float fSure;
++    float fAim;
++    bool bStraight;
++    // The ball's time to his plane, the best save's distance from the contact,
++    // how late he is and the save's name (-1: none).
++    float fTime;
++    float fGap;
++    float fReach;
++    float fLate;
++    const char* pSave;
++    float fSpeed;
++    nlVector3 v3Local;
++    const char* pWhy;
++};
++
++// The states the goalie leaves without a save.
++static bool IsPilotGoalieHelpless(Goalie* pGoalie)
++{
++    switch (pGoalie->mGoalieActionState)
++    {
++    case GOALIEACTION_STS_RECOVER:
++    case GOALIEACTION_ELECTROCUTION:
++    case GOALIEACTION_FROZEN:
++    case GOALIEACTION_SHOCKWAVE_REACT:
++    case GOALIEACTION_DEKE_STUNNED:
++    case GOALIEACTION_HEAD_IMPACT:
++    case GOALIEACTION_UNIDENTIFIED_37:
++    case GOALIEACTION_DAZED:
++        return true;
++    default:
++        return false;
++    }
++}
++
++// The shot's speed by the charge it leaves with.
++static float GetPilotShotSpeed(cFielder* pShooter, float fChargeAfterShot)
++{
++    float fBonus = ClampPilotEv((fChargeAfterShot - 1.0f) / 3.0f, 0.0f, 1.0f);
++    return Interpolate(GetSlowestShotSpeed(pShooter->GetTweaks()), GetFastestShotSpeed(pShooter->GetTweaks()), fBonus);
++}
++
++// The goalie's save table, read once, for how far his saves reach.
++extern nlListContainer<SaveData*> gSaveGrid[6][4];
++static const SaveData* spPilotDumpedSaveTable = NULL;
++
++static void DumpPilotSaveTable()
++{
++    if (!GoalieSave::mbInitialized || GoalieSave::mpSaveTable == NULL
++        || spPilotDumpedSaveTable == GoalieSave::mpSaveTable)
++    {
++        return;
++    }
++    spPilotDumpedSaveTable = GoalieSave::mpSaveTable;
++    static char szTable[60000];
++    int nLength = 0;
++    for (unsigned int i = 0; i < GoalieSave::muNumSaveEntries && nLength < (int)sizeof(szTable) - 400; i++)
++    {
++        const SaveData& save = GoalieSave::mpSaveTable[i];
++        float fContact = save.mfDuration * save.mfMilestonePercent[2];
++        nLength += snprintf(szTable + nLength, sizeof(szTable) - nLength,
++            "%s%u %s (anim %d, type 0x%x, fail %s): save (%.2f, %.2f, %.2f), takeoff (%.2f, %.2f, %.2f), duration %.3f "
++            "s, milestones %.2f/%.2f/%.2f/%.2f/%.2f, contact %.3f s (from the takeoff %.3f s), group (%.2f, %.2f, %.2f) "
++            "to (%.2f, %.2f, %.2f)",
++            i > 0 ? "; " : "", i, save.mszName, save.mnAnimID, save.muSaveType,
++            save.mpFailAnimData != NULL ? save.mpFailAnimData->mszName : "none", save.mv3SavePos.x, save.mv3SavePos.y,
++            save.mv3SavePos.z, save.mv3TakeoffPos.x, save.mv3TakeoffPos.y, save.mv3TakeoffPos.z, save.mfDuration,
++            save.mfMilestonePercent[0], save.mfMilestonePercent[1], save.mfMilestonePercent[2],
++            save.mfMilestonePercent[3], save.mfMilestonePercent[4], fContact,
++            fContact - save.mfDuration * save.mfMilestonePercent[1], save.mv3GroupMinCoords.x,
++            save.mv3GroupMinCoords.y, save.mv3GroupMinCoords.z, save.mv3GroupMaxCoords.x, save.mv3GroupMaxCoords.y,
++            save.mv3GroupMaxCoords.z);
++    }
++    for (int across = 0; across < 6; across++)
++    {
++        for (int up = 0; up < 4 && nLength < (int)sizeof(szTable) - 400; up++)
++        {
++            nLength += snprintf(szTable + nLength, sizeof(szTable) - nLength, "; cell %d/%d:", across, up);
++            for (nlListIterator<SaveData*> it = gSaveGrid[across][up].Begin(); it.IsValid(); it.Next())
++            {
++                if (nLength >= (int)sizeof(szTable) - 100)
++                {
++                    break;
++                }
++                nLength += snprintf(szTable + nLength, sizeof(szTable) - nLength, " %u", it.Current()->muIndex);
++            }
++        }
++    }
++    CarrierLogDetail(szTable, "the goalie's save table: %u saves, crouch %.3f s, a catch within %.2f, lob catches from "
++        "%u (%u), chip misses from %u (%u); the save check pulls a save up to %.1f + %.1f (details in the detail log)",
++        GoalieSave::muNumSaveEntries, GoalieSave::mfCrouchDuration, nlSqrt(GoalieSave::mfCatchAllowDistSq, true),
++        GoalieSave::muLobCatchIndexStart, GoalieSave::muLobCatchCount, GoalieSave::muMissChipIndexStart,
++        GoalieSave::muMissChipCount, sSaveWarp, sSaveBody);
++}
++
++// The distance of the best save from the contact (-1: none in time).
++static float FindPilotSave(const nlVector3& v3Local, const nlVector3& v3LocalVelocity, float fTime,
++    unsigned int uSaveType, bool bTakeoff, const char** ppSave)
++{
++    SaveBlendInfo blend;
++    blend.Reset();
++    SaveData* pSave = GoalieSave::FindBestSave(blend, v3Local, v3LocalVelocity, fTime, false, uSaveType, bTakeoff);
++    if (pSave == NULL)
++    {
++        return -1.0f;
++    }
++    *ppSave = pSave->mszName;
++    nlVector3 v3Gap;
++    nlVec3Sub(v3Gap, v3Local, blend.mv3BlendedSavePos);
++    return nlSqrt(nlVec3LengthSquared(v3Gap), true);
++}
++
++// How late the goalie is for his save when none is in time (negative: in
++// time); false when there is no save at all.
++static bool GetPilotSaveLate(const nlVector3& v3Local, const nlVector3& v3LocalVelocity, float fTime, float fReach,
++    unsigned int uSaveType, float* pLate, float* pGap, const char** ppSave)
++{
++    SaveBlendInfo blend;
++    blend.Reset();
++    SaveData* pSave
++        = GoalieSave::FindBestSave(blend, v3Local, v3LocalVelocity, fTime, false, uSaveType | 0xFFFCu, true);
++    if (pSave == NULL)
++    {
++        blend.Reset();
++        pSave = GoalieSave::FindBestSave(blend, v3Local, v3LocalVelocity, 5.0f, false, 0xFFFCu, false);
++    }
++    if (pSave == NULL)
++    {
++        return false;
++    }
++    *ppSave = pSave->mszName;
++    float fMeet = fTime;
++    if (fabsf(v3LocalVelocity.x) > 0.001f)
++    {
++        fMeet += (blend.mv3BlendedSavePos.x - v3Local.x) / v3LocalVelocity.x;
++    }
++    *pLate = blend.mfMilestoneTime[2] - blend.mfMilestoneTime[1] - fMeet;
++    nlVector3 v3Gap;
++    nlVec3Sub(v3Gap, v3Local, blend.mv3BlendedSavePos);
++    *pGap = nlSqrt(nlVec3LengthSquared(v3Gap), true);
++    float fBeyond = (*pGap - fReach) / sSaveMoveSpeed;
++    *pLate = *pLate > fBeyond ? *pLate : fBeyond;
++    return true;
++}
++
++// The goalie's save facing for a ball, as the game sets it.
++static unsigned short GetPilotSaveFacing(Goalie* pGoalie, const nlVector3& v3Goalie, const nlVector3& v3Ball,
++    const nlVector3& v3Velocity)
++{
++    float fLine = cField::GetGoalLineX(1U);
++    if (v3Goalie.x > fLine - 0.1f)
++    {
++        return 0x8000;
++    }
++    if (v3Goalie.x < 0.1f - fLine)
++    {
++        return 0;
++    }
++    nlVector3 v3ToBall;
++    nlVec3Sub(v3ToBall, v3Ball, v3Goalie);
++    float fBallOffSq = nlVec3LengthSquared(v3ToBall);
++    nlVec3Normalize(v3ToBall, v3ToBall);
++    if (nlVec3LengthSquared(v3Velocity) > 0.01f)
++    {
++        nlVector3 v3Against;
++        nlVec3Scale(v3Against, v3Velocity, -1.0f);
++        nlVec3Normalize(v3Against, v3Against);
++        nlVecLerp(v3ToBall, v3ToBall, v3Against, 0.5f);
++    }
++    nlVector3 v3Post1;
++    nlVector3 v3Post2;
++    pGoalie->m_pTeam->m_pNet->GetPostLocation(v3Post1, 0, 0.5f);
++    pGoalie->m_pTeam->m_pNet->GetPostLocation(v3Post2, 1, 0.5f);
++    nlVec3Sub(v3Post1, v3Post1, v3Goalie);
++    nlVec3Sub(v3Post2, v3Post2, v3Goalie);
++    float fLeft = nlVec3DotProduct(v3ToBall, v3Post1);
++    float fRight = nlVec3DotProduct(v3ToBall, v3Post2);
++    nlVector3 v3Facing = v3ToBall;
++    if (fLeft > 0.0f || fRight > 0.0f)
++    {
++        const nlVector3& v3Near = fLeft > fRight ? v3Post1 : v3Post2;
++        const nlVector3& v3Far = fLeft > fRight ? v3Post2 : v3Post1;
++        nlVec3Set(v3Facing, v3Near.y, -v3Near.x, 0.0f);
++        if (nlVec3DotProduct(v3Facing, v3Far) > 0.0f)
++        {
++            nlVec3Scale(v3Facing, v3Facing, -1.0f);
++        }
++    }
++    if (fBallOffSq < 1.44f)
++    {
++        nlVector3 v3BallToGoal;
++        nlVec3Sub(v3BallToGoal, v3Ball, pGoalie->m_pTeam->m_pNet->m_v3NetLocation);
++        nlVec3Normalize(v3Facing, v3Facing);
++        nlVec3Normalize(v3BallToGoal, v3BallToGoal);
++        nlVecLerp(v3Facing, v3Facing, v3BallToGoal, 0.5f);
++    }
++    return nlATan2Angle(v3Facing.y, v3Facing.x);
++}
++
++// How far from the contact a save still stops the ball fTime away.
++static float GetPilotSaveReach(float fTime)
++{
++    float fWait = fTime - sSaveDiveTime;
++    return sSaveWarp + sSaveBody + (fWait > 0.0f ? sSaveMoveSpeed * fWait : 0.0f);
++}
++
++static void JudgePilotSave(cFielder* pShooter, const nlVector3& v3Spot, float fChargeAfterShot, float fAim,
++    PilotSaveCheck* pCheck)
++{
++    pCheck->fSure = 0.0f;
++    pCheck->fAim = fAim;
++    pCheck->bStraight = false;
++    pCheck->fTime = -1.0f;
++    pCheck->fGap = -1.0f;
++    pCheck->fReach = 0.0f;
++    pCheck->fLate = -1.0f;
++    pCheck->pSave = "";
++    pCheck->fSpeed = 0.0f;
++    nlVec3Set(pCheck->v3Local, 0.0f, 0.0f, 0.0f);
++    Goalie* pGoalie = pShooter->m_pTeam->GetOtherTeam()->GetGoalie();
++    if (pGoalie == NULL || !GoalieSave::mbInitialized)
++    {
++        pCheck->pWhy = "no goalie";
++        return;
++    }
++    DumpPilotSaveTable();
++    cNet* pNet = pShooter->m_pTeam->GetOtherNet();
++    nlVector3 v3Goalie;
++    nlVec3Set(v3Goalie, pGoalie->m_DetChar.m_v3Position.x + sSaveKickTime * pGoalie->m_DetChar.m_v3Velocity.x,
++        pGoalie->m_DetChar.m_v3Position.y + sSaveKickTime * pGoalie->m_DetChar.m_v3Velocity.y, 0.0f);
++    float fSide = 0.5f * cNet::GetNetWidth() - (0.18f + cNet::GetPostRadius()
++        + gGameTweaks.m_pGameTweaks->fShotPostOffset.GetValue());
++    float fAbsX = fabsf(v3Spot.x);
++    nlVector3 v3Target;
++    nlVec3Set(v3Target, 1.005f * pNet->m_v3NetLocation.x, fAim * fSide, 0.5f * cNet::GetNetHeight());
++    if (fabsf(v3Spot.y - fAim * fSide) < fabsf(v3Spot.y + fAim * fSide))
++    {
++        v3Target.x = 0.985f * pNet->m_v3NetLocation.x;
++    }
++    if (fabsf(v3Spot.y) < 1.5f + fSide
++        && (fAbsX > fabsf(pGoalie->m_DetChar.m_v3Position.x) || fAbsX > cField::GetGoalLineX(1U) - 1.5f))
++    {
++        pCheck->bStraight = true;
++        pCheck->fAim = 0.0f;
++        v3Target.x = (fabsf(v3Spot.y) < fSide ? 1.1f : 1.005f) * pNet->m_v3NetLocation.x;
++        v3Target.y = 0.9f * ClampPilotEv(v3Spot.y, -fSide, fSide);
++    }
++    nlVector3 v3Start;
++    nlVec3Set(v3Start, v3Spot.x, v3Spot.y, sShotKickHeight);
++    nlVector3 v3Path;
++    nlVec3Set(v3Path, v3Target.x, v3Target.y, 0.0f);
++    if (GetCarrierSegmentDistance(v3Goalie, v3Spot, v3Path) < sSaveBodyBlock)
++    {
++        pCheck->pWhy = "his body is in its path";
++        return;
++    }
++    if (IsPilotGoalieHelpless(pGoalie))
++    {
++        pCheck->fSure = 1.0f;
++        pCheck->pWhy = "he cannot act";
++        return;
++    }
++    float fDX = v3Target.x - v3Start.x;
++    float fDY = v3Target.y - v3Start.y;
++    float fLength = nlSqrt(fDX * fDX + fDY * fDY, true);
++    pCheck->fSpeed = GetPilotShotSpeed(pShooter, fChargeAfterShot);
++    if (fLength < 0.01f)
++    {
++        pCheck->fSure = 1.0f;
++        pCheck->pWhy = "at the goal";
++        return;
++    }
++    if (fLength * sShotDrag >= pCheck->fSpeed)
++    {
++        pCheck->pWhy = "the ball stops before the goal";
++        return;
++    }
++    nlVector3 v3Dir;
++    nlVec3Set(v3Dir, fDX / fLength, fDY / fLength, 0.0f);
++    nlVector3 v3Velocity;
++    nlVec3Set(v3Velocity, v3Dir.x * pCheck->fSpeed, v3Dir.y * pCheck->fSpeed, 0.0f);
++    unsigned short aFacing = GetPilotSaveFacing(pGoalie, v3Goalie, v3Start, v3Velocity);
++    float fSin;
++    float fCos;
++    nlSinCos(&fSin, &fCos, aFacing);
++    float fPlane = fCos * v3Goalie.x + fSin * v3Goalie.y + gfSavePlaneOffset;
++    float fClosing = fCos * v3Dir.x + fSin * v3Dir.y;
++    float fAlong = fClosing < -0.001f ? (fPlane - (fCos * v3Start.x + fSin * v3Start.y)) / fClosing : -1.0f;
++    nlVector3 v3Contact;
++    nlVec3Set(v3Contact, v3Start.x + fAlong * v3Dir.x, v3Start.y + fAlong * v3Dir.y,
++        v3Start.z + (v3Target.z - v3Start.z) * (fAlong > 0.0f ? fAlong / fLength : 0.0f));
++    if (fAlong <= 0.0f || fabsf(v3Contact.x) > cField::GetGoalLineX(1U))
++    {
++        pCheck->fSure = 1.0f;
++        pCheck->pWhy = fAlong <= 0.0f ? "the ball never meets his plane" : "the ball meets his plane behind the goal line";
++        return;
++    }
++    float fTime = -logf(1.0f - fAlong * sShotDrag / pCheck->fSpeed) / sShotDrag;
++    pCheck->fTime = fTime;
++    float fSpeedThere = pCheck->fSpeed * expf(-sShotDrag * fTime);
++    nlVec3Set(v3Velocity, v3Dir.x * fSpeedThere, v3Dir.y * fSpeedThere, 0.0f);
++    nlVector3 v3Local;
++    nlVector3 v3LocalVelocity;
++    GetLocalPoint(v3Local, v3Contact, v3Goalie, aFacing);
++    GetLocalPoint(v3LocalVelocity, v3Velocity, v3Zero, aFacing);
++    pCheck->v3Local = v3Local;
++    unsigned int uSaveType = pGoalie->m_DetPlayer.m_tFireTimer.m_uPackedTime != 0 ? 0xFFFCu : 0xFFFFu;
++    bool bTakeoff = pGoalie->mGoalieActionState == GOALIEACTION_PRE_CROUCH
++        || pGoalie->mGoalieActionState == GOALIEACTION_PURSUE_BALL_CARRIER || pGoalie->mUrgency == URGENCY_HIGH;
++    float fReach = GetPilotSaveReach(fTime);
++    pCheck->fGap = FindPilotSave(v3Local, v3LocalVelocity, fTime, uSaveType, bTakeoff, &pCheck->pSave);
++    pCheck->fReach = fReach;
++    if (pCheck->fGap >= 0.0f && pCheck->fGap <= fReach)
++    {
++        pCheck->pWhy = "a save reaches it";
++        return;
++    }
++    float fLateGap;
++    if (!GetPilotSaveLate(v3Local, v3LocalVelocity, fTime, fReach, uSaveType, &pCheck->fLate, &fLateGap,
++            &pCheck->pSave))
++    {
++        pCheck->fSure = 1.0f;
++        pCheck->pWhy = "no save at all";
++        return;
++    }
++    pCheck->fGap = fLateGap;
++    pCheck->fSure = EvRamp(pCheck->fLate, sSaveLateNone, sSaveLateSure);
++    pCheck->pWhy = pCheck->fSure <= 0.0f ? "a save from its takeoff reaches it"
++        : pCheck->fSure >= 1.0f          ? "too late for a save"
++                                         : "late for a save";
++}
++
++// The better half of the goal for a sure shot (fAim 0: both).
++static void JudgePilotSaveBest(cFielder* pShooter, const nlVector3& v3Spot, float fChargeAfterShot, float fAim,
++    PilotSaveCheck* pCheck)
++{
++    JudgePilotSave(pShooter, v3Spot, fChargeAfterShot, fAim != 0.0f ? fAim : 1.0f, pCheck);
++    if (pCheck->bStraight || pCheck->fSure >= 1.0f)
++    {
++        return;
++    }
++    PilotSaveCheck other;
++    JudgePilotSave(pShooter, v3Spot, fChargeAfterShot, -pCheck->fAim, &other);
++    if (other.fSure > pCheck->fSure)
++    {
++        *pCheck = other;
++    }
++}
++
++// Save checks cached per tick, shooter, spot, aim and shot speed step.
++static float sSaveSpeedStep = 0.5f;
++struct PilotSaveCacheEntry
++{
++    int nFrame;
++    cFielder* pShooter;
++    float fX;
++    float fY;
++    float fAim;
++    int nSpeed;
++    PilotSaveCheck check;
++};
++static PilotSaveCacheEntry sPilotSaveCache[8];
++static int snPilotSaveCacheNext = 0;
++
++static void JudgePilotSaveCached(cFielder* pShooter, const nlVector3& v3Spot, float fChargeAfterShot, float fAim,
++    PilotSaveCheck* pCheck)
++{
++    int nFrame = GetFixedUpdateTask()->GetFrame();
++    int nSpeed = (int)(GetPilotShotSpeed(pShooter, fChargeAfterShot) / sSaveSpeedStep + 0.5f);
++    for (int i = 0; i < 8; i++)
++    {
++        PilotSaveCacheEntry& entry = sPilotSaveCache[i];
++        if (entry.pShooter == pShooter && entry.nFrame == nFrame && entry.fX == v3Spot.x && entry.fY == v3Spot.y
++            && entry.fAim == fAim && entry.nSpeed == nSpeed)
++        {
++            *pCheck = entry.check;
++            return;
++        }
++    }
++    JudgePilotSaveBest(pShooter, v3Spot, fChargeAfterShot, fAim, pCheck);
++    PilotSaveCacheEntry& entry = sPilotSaveCache[snPilotSaveCacheNext];
++    snPilotSaveCacheNext = (snPilotSaveCacheNext + 1) % 8;
++    entry.nFrame = nFrame;
++    entry.pShooter = pShooter;
++    entry.fX = v3Spot.x;
++    entry.fY = v3Spot.y;
++    entry.fAim = fAim;
++    entry.nSpeed = nSpeed;
++    entry.check = *pCheck;
++}
++
++// The game's chance of a chip from a spot.
++struct PilotLobChance
++{
++    float fRatio;
++    float fOut;
++    float fOpen;
++    float fScore;
++    float fChance;
++    float fBest;
++};
++
++static void GetPilotLobChance(cFielder* pShooter, const nlVector3& v3Spot, float fChargeBefore, PilotLobChance* pLob)
++{
++    Goalie* pGoalie = pShooter->m_pTeam->GetOtherTeam()->GetGoalie();
++    cNet* pNet = pShooter->m_pTeam->GetOtherNet();
++    float fHalf = 0.5f * cNet::GetNetWidth();
++    pLob->fRatio = 0.0f;
++    pLob->fOut = 0.0f;
++    if (pGoalie != NULL)
++    {
++        const nlVector3& v3Goalie = pGoalie->m_DetChar.m_v3Position;
++        float fGoalieY = ClampPilotEv(v3Goalie.y, -fHalf, fHalf);
++        float fGoalieOff = nlSqrt((v3Goalie.x - pGoalie->m_pTeam->m_pNet->m_v3NetLocation.x)
++                * (v3Goalie.x - pGoalie->m_pTeam->m_pNet->m_v3NetLocation.x)
++            + (v3Goalie.y - fGoalieY) * (v3Goalie.y - fGoalieY), true);
++        float fSpotY = ClampPilotEv(v3Spot.y, -fHalf, fHalf);
++        float fSpotOff = nlSqrt((v3Spot.x - pNet->m_v3NetLocation.x) * (v3Spot.x - pNet->m_v3NetLocation.x)
++            + (v3Spot.y - fSpotY) * (v3Spot.y - fSpotY), true);
++        fGoalieOff = fGoalieOff > 0.0f ? fGoalieOff : 0.1f;
++        fSpotOff = fSpotOff > 0.0f ? fSpotOff : 0.1f;
++        pLob->fRatio = fGoalieOff / fSpotOff;
++        pLob->fOut = NormalizeVal(pLob->fRatio, g_pGame->m_pFuzzyTweaks->fGoalieOutOfPositionDistanceMin,
++            g_pGame->m_pFuzzyTweaks->fGoalieOutOfPositionDistanceMax);
++    }
++    pLob->fOpen = GoalConeOpenness(v3Spot, pNet->m_v3NetLocation, pShooter, 0.0f, 0.2f, 1.0f, 0.0f, NULL);
++    float fScore = gChipShotMeterGoaliePositionWeight * pLob->fOut + gChipShotMeterNetOpenWeight * pLob->fOpen
++        + gChipShotMeterChargeWeight * 0.25f * fChargeBefore;
++    pLob->fScore = fScore < 1.0f ? fScore : 1.0f;
++    pLob->fChance = pShooter->GetShotProbability(pLob->fScore);
++    pLob->fBest = pShooter->GetShotProbability(1.0f);
++}
++
++// A shot's factors and its lob's, for the EV and the logs.
++struct PilotShotParts
++{
++    float fStyle;
++    float fCharge;
++    float fShooter;
++    float fRange;
++    float fCover;
++    float fItem;
++    float fMiss;
++    bool bOwnHalf;
++    PilotSaveCheck save;
++    float fShot;
++    PilotLobChance lob;
++    float fLob;
++    bool bLob;
++};
++
++// A shot's EV and its factors. bNow: judged for now, else a prediction
++// without the sure shot and the lob.
++static float GetPilotShotParts(cFielder* pShooter, const nlVector3& v3Spot, float fChargeAfterShot, bool bOneTimer,
++    float fWindup, float fAim, PilotShotParts* pParts, bool bNow = true, bool bSure = true)
++{
++    pParts->fStyle = bOneTimer ? sEvShotOneTimer : sEvShotOther;
++    pParts->fCharge = EvBallcharge(fChargeAfterShot);
++    float fShooting = pShooter->GetTweaks()->fShooting;
++    pParts->fShooter = sEvShotShooterFloor + (1.0f - sEvShotShooterFloor) * ClampPilotEv(fShooting, 0.0f, 1.0f);
++    pParts->fRange = EvGoalDistance(pShooter, v3Spot);
++    pParts->fCover = fAim != 0.0f && IsPilotShotCovered(pShooter, fAim) ? sEvShotCovered : 1.0f;
++    pParts->fItem = !bOneTimer && fWindup >= sChargeWindupTime - 0.001f ? sEvShotItem : 0.0f;
++    float fOtherX = pShooter->m_pTeam->GetOtherNet()->m_v3NetLocation.x;
++    pParts->bOwnHalf = v3Spot.x * fOtherX <= 0.0f;
++    nlVector3 v3Miss;
++    nlVec3Set(v3Miss, 0.0f, 0.0f, 0.0f);
++    if (pParts->bOwnHalf)
++    {
++        pParts->fRange = 0.0f;
++        nlVec3Set(v3Miss, v3Spot.x + (fOtherX < 0.0f ? -sEvOwnHalfShotOn : sEvOwnHalfShotOn), v3Spot.y, 0.0f);
++    }
++    pParts->fMiss = EvRisk(pShooter, v3Miss);
++    float fGoal = pParts->fStyle * pParts->fCharge * pParts->fShooter * pParts->fRange * pParts->fCover;
++    if (bNow && bSure)
++    {
++        JudgePilotSaveCached(pShooter, v3Spot, fChargeAfterShot, fAim, &pParts->save);
++    }
++    else
++    {
++        pParts->save.fSure = 0.0f;
++        pParts->save.fAim = fAim;
++        pParts->save.bStraight = false;
++        pParts->save.fTime = -1.0f;
++        pParts->save.fGap = -1.0f;
++        pParts->save.fReach = 0.0f;
++        pParts->save.fLate = -1.0f;
++        pParts->save.pSave = "";
++        pParts->save.fSpeed = 0.0f;
++        nlVec3Set(pParts->save.v3Local, 0.0f, 0.0f, 0.0f);
++        pParts->save.pWhy = bSure ? "a prediction" : "not after a windup";
++    }
++    if (pParts->bOwnHalf)
++    {
++        pParts->save.fSure = 0.0f;
++    }
++    float fSure = sEvShotSure * pParts->save.fSure;
++    fGoal = fGoal > fSure ? fGoal : fSure;
++    pParts->fShot = fGoal + pParts->fItem - (1.0f - fGoal) * pParts->fMiss;
++    memset(&pParts->lob, 0, sizeof(pParts->lob));
++    pParts->fLob = -99.0f;
++    if (bNow)
++    {
++        float fBefore = fChargeAfterShot - GetShotChargeGain(pShooter);
++        GetPilotLobChance(pShooter, v3Spot, fBefore > 0.0f ? fBefore : 0.0f, &pParts->lob);
++        pParts->lob.fChance = pParts->lob.fChance > sLobChanceCut ? pParts->lob.fChance - sLobChanceCut : 0.0f;
++        Goalie* pLobGoalie = pShooter->m_pTeam->GetOtherTeam()->GetGoalie();
++        if (pLobGoalie != NULL
++            && GetCarrierDistance(v3Spot, pLobGoalie->m_DetChar.m_v3Position) < sLobBodyBlock)
++        {
++            pParts->lob.fChance = 0.0f;
++        }
++        float fShare = pParts->bOwnHalf || pParts->lob.fBest <= 0.0f ? 0.0f : pParts->lob.fChance / pParts->lob.fBest;
++        float fChance = pParts->bOwnHalf ? 0.0f : 0.01f * pParts->lob.fChance;
++        pParts->fLob = sEvLobBest * fShare + pParts->fItem - (1.0f - fChance) * pParts->fMiss;
++    }
++    pParts->bLob = pParts->fLob > pParts->fShot;
++    return pParts->bLob ? pParts->fLob : pParts->fShot;
++}
++
++float EvShot(cFielder* pShooter, const nlVector3& v3Spot, float fChargeAfterShot, bool bOneTimer, float fWindup,
++    float fAim)
++{
++    PilotShotParts parts;
++    return GetPilotShotParts(pShooter, v3Spot, fChargeAfterShot, bOneTimer, fWindup, fAim, &parts, false);
++}
++
++// The shot without its sure part and its lob: a hit comes before the kick.
++static float DropPilotShotSure(PilotShotParts* pParts, const char* pWhy)
++{
++    float fGoal = pParts->fStyle * pParts->fCharge * pParts->fShooter * pParts->fRange * pParts->fCover;
++    pParts->save.fSure = 0.0f;
++    pParts->save.pWhy = pWhy;
++    pParts->fShot = fGoal + pParts->fItem - (1.0f - fGoal) * pParts->fMiss;
++    pParts->fLob = -99.0f;
++    pParts->bLob = false;
++    return pParts->fShot;
++}
++
++// The side a shot aims at.
++static float GetPilotShotPartsAim(const PilotShotParts& parts, float fAim)
++{
++    float fGoal = parts.fStyle * parts.fCharge * parts.fShooter * parts.fRange * parts.fCover;
++    if (!parts.bLob && parts.save.fSure > 0.0f && sEvShotSure * parts.save.fSure > fGoal && parts.save.fAim != 0.0f)
++    {
++        return parts.save.fAim;
++    }
++    return fAim;
++}
++
++static void DescribePilotShot(const PilotShotParts& parts, float fValue, char* szText, int nSize)
++{
++    float fGoal = parts.fStyle * parts.fCharge * parts.fShooter * parts.fRange * parts.fCover;
++    const PilotSaveCheck& save = parts.save;
++    char szSave[200];
++    if (save.fTime >= 0.0f)
++    {
++        snprintf(szSave, sizeof(szSave), "the ball %.2f s to his plane at %.1f/s, contact (%.1f, %.1f, %.1f) in his "
++            "frame, best save %s %.2f away (reach %.2f), late %.2f s", save.fTime, save.fSpeed, save.v3Local.x,
++            save.v3Local.y, save.v3Local.z, save.fGap >= 0.0f ? save.pSave : "none", save.fGap >= 0.0f ? save.fGap : 0.0f,
++            save.fReach, save.fLate);
++    }
++    else
++    {
++        szSave[0] = '\0';
++    }
++    snprintf(szText, nSize, "%s: shot: style %.2f x charge %.2f x shooter %.2f x range %.2f x cover %.2f = %.3f, sure "
++        "%.2f (%s%s%s, %s) x %.2f, + item %.2f, - miss %.3f%s = %.3f; lob: chance %.1f %% of %.1f %% (score %.2f: out "
++        "of position %.2f (ratio %.2f), openness %.2f) x %.2f, - miss = %.3f", parts.bLob ? "lob" : "shot",
++        parts.fStyle, parts.fCharge, parts.fShooter, parts.fRange, parts.fCover, fGoal, save.fSure, save.pWhy,
++        szSave[0] != '\0' ? ": " : "", szSave,
++        save.bStraight ? "straight at the goal" : save.fAim < 0.0f ? "- y half" : "+ y half", sEvShotSure, parts.fItem,
++        parts.fMiss, parts.bOwnHalf ? " (own half: no goal, lost farther on)" : "", parts.fShot, parts.lob.fChance,
++        parts.lob.fBest, parts.lob.fScore, parts.lob.fOut, parts.lob.fRatio, parts.lob.fOpen, sEvLobBest, parts.fLob);
++    (void)fValue;
++}
++
++// The best windup for the Charge: the shot at each release time by the chance
++// that no tackle comes first, else the risk at his spot (-99: none fits).
++static float EvPilotCharge(cFielder* pShooter, const nlVector3& v3Spot, float fBefore, float fElapsed, float fTotal,
++    float fFree, float fCertain, float fAim, float fStep, float* pWindup, PilotShotParts* pParts, float* pChance,
++    bool bNow = false)
++{
++    float fBest = -99.0f;
++    *pWindup = -1.0f;
++    *pChance = 0.0f;
++    float fLoss = EvRisk(pShooter, v3Spot);
++    float fFull = sChargeWindupTime + fStep - 0.002f;
++    float fEnd = fTotal - sChargeEndMargin;
++    fEnd = fEnd < fFull ? fEnd : fFull;
++    float fCharged = CapBallCharge(fBefore + GetWindupGain(pShooter, fElapsed));
++    for (float fWindup = fElapsed + fStep; fWindup <= fEnd + 0.001f; fWindup += fStep)
++    {
++        float fNeeds = fWindup - fElapsed + sChargeShotLead;
++        if (fNeeds > fCertain)
++        {
++            break;
++        }
++        float fChance = fNeeds <= fFree ? 1.0f : fFree / fNeeds;
++        PilotShotParts parts;
++        bool bKick = fFree - (fWindup - fElapsed) >= sSureKickTime;
++        float fShot = GetPilotShotParts(pShooter, v3Spot, GetChargeAfterWindupShot(pShooter, fBefore, fWindup), false,
++            fWindup, fAim, &parts, bNow && bKick, !bNow);
++        fShot = fChance * fShot - (1.0f - fChance) * fLoss;
++        float fCharge = CapBallCharge(fBefore + GetWindupGain(pShooter, fWindup));
++        bool bLonger = bNow && fChance >= 1.0f && fCharge > fCharged + 0.001f && fShot >= fBest - 0.0001f;
++        fCharged = fCharge;
++        if (fShot > fBest || bLonger)
++        {
++            fBest = fShot;
++            *pWindup = fWindup;
++            *pParts = parts;
++            *pChance = fChance;
++        }
++    }
++    return fBest;
++}
+ 
+ void AddPilotEvTerm(PilotOption* pOption, const char* pName, float fValue)
+ {
+@@ -4899,6 +5688,151 @@ static bool IsPilotOpponentsHalf(cFielder* pFielder, const nlVector3& v3Spot)
+     return v3Spot.x * pFielder->m_pTeam->GetOtherNet()->m_v3NetLocation.x > 0.0f;
+ }
+ 
++// Shoot: a tap now, or the windup released now.
++class PilotShootEvaluator : public PilotEvaluator
++{
++public:
++    virtual int GetAction() const { return PILOT_ACTION_SHOOT; }
++    virtual const char* GetName() const { return "Shoot"; }
++
++    virtual bool IsPossible(const PilotSituation& s, const char** ppWhyNot)
++    {
++        if (s.pReceive != NULL)
++        {
++            return IsPilotOneTimerPossible(s, ppWhyNot);
++        }
++        cFielder* pFielder = s.pFielder;
++        int nAction = pFielder->m_eActionState;
++        if (pFielder->m_pBall == NULL
++            || (nAction != ACTION_RUNNING_WB && nAction != ACTION_NEED_ACTION && nAction != ACTION_SHOT_WINDUP))
++        {
++            *ppWhyNot = "not able to shoot now";
++            return false;
++        }
++        if (nAction != ACTION_SHOT_WINDUP && !IsPilotOpponentsHalf(pFielder, pFielder->m_DetChar.m_v3Position))
++        {
++            *ppWhyNot = "~in its own half";
++            return false;
++        }
++        return true;
++    }
++
++    virtual void Evaluate(const PilotSituation& s, PilotOption* pOption)
++    {
++        if (s.pReceive != NULL)
++        {
++            EvalPilotOneTimer(s, pOption);
++            return;
++        }
++        cFielder* pFielder = s.pFielder;
++        char szAim[160];
++        float fAim = ChoosePilotShotAim(pFielder, szAim, sizeof(szAim));
++        bool bWindup = pFielder->m_eActionState == ACTION_SHOT_WINDUP;
++        float fWindup = bWindup ? pFielder->m_pShotMeter->GetTime() : 0.0f;
++        float fAfter = GetBallChargeAfterShot(pFielder);
++        PilotShotParts parts;
++        float fShot = GetPilotShotParts(pFielder, pFielder->m_DetChar.m_v3Position, fAfter, false, fWindup, fAim, &parts);
++        if (s.bStand && s.stand.fContact < sSureKickTime)
++        {
++            fShot = DropPilotShotSure(&parts, "a hit before the kick");
++        }
++        char szShot[700];
++        DescribePilotShot(parts, fShot, szShot, sizeof(szShot));
++        pOption->eState = PILOT_SHOOT;
++        pOption->fAim = GetPilotShotPartsAim(parts, fAim);
++        pOption->bLob = parts.bLob;
++        pOption->fEv = fShot;
++        AddPilotEvTerm(pOption, "charge", parts.fCharge);
++        AddPilotEvTerm(pOption, "range", parts.fRange);
++        AddPilotEvTerm(pOption, "sure", parts.save.fSure);
++        AddPilotEvTerm(pOption, "lob chance", parts.lob.fChance);
++        SetPilotOptionWhy(pOption, "%s after %.2f s, leaving with %.1f: %s; %s", bWindup ? "the windup released" : "a tap",
++            fWindup, fAfter, szShot, szAim);
++    }
++};
++
++// Charge: starts or holds a windup and releases it at the best moment. Wins a
++// tie with the Shoot.
++class PilotChargeEvaluator : public PilotEvaluator
++{
++public:
++    virtual int GetAction() const { return PILOT_ACTION_CHARGE; }
++    virtual const char* GetName() const { return "Charge"; }
++
++    virtual bool IsPossible(const PilotSituation& s, const char** ppWhyNot)
++    {
++        cFielder* pFielder = s.pFielder;
++        int nAction = pFielder->m_eActionState;
++        if (pFielder->m_pBall == NULL
++            || (nAction != ACTION_RUNNING_WB && nAction != ACTION_NEED_ACTION && nAction != ACTION_SHOT_WINDUP))
++        {
++            *ppWhyNot = "not able to wind up now";
++            return false;
++        }
++        if (nAction != ACTION_SHOT_WINDUP && !IsPilotOpponentsHalf(pFielder, pFielder->m_DetChar.m_v3Position))
++        {
++            *ppWhyNot = "~in its own half";
++            return false;
++        }
++        float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++        if (nAction == ACTION_SHOT_WINDUP && pFielder->m_pShotMeter->GetTime() >= sChargeWindupTime - 0.001f)
++        {
++            *ppWhyNot = "the windup is full";
++            return false;
++        }
++        if (s.bStand && s.stand.fCertain <= sChargeShotLead + fTick)
++        {
++            *ppWhyNot = "a hit before the release";
++            return false;
++        }
++        return true;
++    }
++
++    virtual void Evaluate(const PilotSituation& s, PilotOption* pOption)
++    {
++        cFielder* pFielder = s.pFielder;
++        bool bWindup = pFielder->m_eActionState == ACTION_SHOT_WINDUP;
++        ShotMeter* pMeter = pFielder->m_pShotMeter;
++        float fElapsed = bWindup ? pMeter->GetTime() : 0.0f;
++        float fTotal = bWindup ? pMeter->GetTotalDuration() : GetShootingWindupTotalTime(pFielder->GetTweaks());
++        float fBefore = s.fCharge - (bWindup ? GetWindupGain(pFielder, fElapsed) : 0.0f);
++        fBefore = fBefore > 0.0f ? fBefore : 0.0f;
++        char szAim[160];
++        float fAim = ChoosePilotShotAim(pFielder, szAim, sizeof(szAim));
++        float fFree = s.bStand ? s.stand.fContact : 99.0f;
++        float fCertain = s.bStand ? s.stand.fCertain : 99.0f;
++        float fWindup;
++        float fChance;
++        PilotShotParts parts;
++        float fShot = EvPilotCharge(pFielder, pFielder->m_DetChar.m_v3Position, fBefore, fElapsed, fTotal, fFree,
++            fCertain, fAim, FixedUpdateTask::GetPhysicsUpdateTick(), &fWindup, &parts, &fChance, true);
++        if (fWindup < 0.0f)
++        {
++            pOption->bPossible = false;
++            pOption->pNotPossible = "no release fits before the hit";
++            return;
++        }
++        if (parts.fItem <= 0.0f && CapBallCharge(fBefore + GetWindupGain(pFielder, fWindup)) <= s.fCharge + 0.001f)
++        {
++            pOption->bPossible = false;
++            pOption->pNotPossible = "the ball is full, the item not within reach";
++            return;
++        }
++        char szShot[700];
++        DescribePilotShot(parts, fShot, szShot, sizeof(szShot));
++        pOption->eState = PILOT_CHARGE;
++        pOption->fWindup = fWindup;
++        pOption->fAim = fAim;
++        pOption->fEv = fShot;
++        AddPilotEvTerm(pOption, "charge", parts.fCharge);
++        AddPilotEvTerm(pOption, "item", parts.fItem);
++        AddPilotEvTerm(pOption, "chance", fChance);
++        SetPilotOptionWhy(pOption, "%s to %.2f s, then the shot (chance %.2f, a loss %.3f): %s (the first hit standing "
++            "%s); %s", bWindup ? "holds the windup" : "a windup", fWindup, fChance,
++            EvRisk(pFielder, pFielder->m_DetChar.m_v3Position), szShot, s.bStand ? s.stand.szWhat : "none", szAim);
++    }
++};
++
+ 
+ 
+ static PilotPassEvaluator sPilotPassEvaluator;
+@@ -4978,6 +5912,8 @@ public:
+     }
+ };
+ static PilotDribbleEvaluator sPilotDribbleEvaluator;
++static PilotShootEvaluator sPilotShootEvaluator;
++static PilotChargeEvaluator sPilotChargeEvaluator;
+ 
+ PilotEvaluator* GetPilotEvaluator(int eAction)
+ {
+@@ -5542,6 +6478,220 @@ public:
+     }
+ };
+ 
++// Charge: holds the shot's windup on the spot; the chooser decides when to
++// shoot, pass or deke.
++class PilotCharge : public PilotState
++{
++public:
++    virtual const char* GetName() const { return "Charge"; }
++
++    virtual bool Enter(cFielder* pFielder, const PilotNext&)
++    {
++        if (pFielder->m_pBall == NULL
++            || (pFielder->m_eActionState != ACTION_RUNNING_WB && pFielder->m_eActionState != ACTION_NEED_ACTION))
++        {
++            return false;
++        }
++        pFielder->InitActionShotWindup();
++        if (pFielder->m_eActionState != ACTION_SHOT_WINDUP)
++        {
++            return false;
++        }
++        PilotNote(pFielder, "charges on the spot, %.1f from the goal, %.1f from the goalie, charge %.1f (0.45 s window "
++            "%.2f s, the meter's end %.2f s)", GetCarrierGoalDistance(pFielder), GetCarrierGoalieDistance(pFielder),
++            GetBallChargeValue(g_pBall, 0), pFielder->m_pShotMeter->GetShotDuration(),
++            pFielder->m_pShotMeter->GetTotalDuration());
++        return true;
++    }
++
++    virtual bool Update(cFielder* pFielder, float, PilotNext* pNext)
++    {
++        if (pFielder->m_pBall == NULL || pFielder->m_eActionState == ACTION_SHOT_WINDUP)
++        {
++            return false;
++        }
++        if (pFielder->m_eActionState != ACTION_RUNNING_WB && pFielder->m_eActionState != ACTION_NEED_ACTION)
++        {
++            return false;
++        }
++        pNext->eState = PILOT_DRIBBLE;
++        pNext->pReason = "the windup ended without a shot";
++        return true;
++    }
++};
++
++// Shoot: taps a shot, or volleys a loose ball in reach, aimed at the chosen side.
++class PilotShoot : public PilotState
++{
++public:
++    PilotShoot()
++        : mfAim(0.0f)
++        , mbRelease(false)
++        , mnWindupFrame(0)
++        , mbLob(false)
++        , mbOneTouch(false)
++        , mbVolley(false)
++    {
++    }
++
++    virtual const char* GetName() const { return "Shoot"; }
++
++    virtual bool Enter(cFielder* pFielder, const PilotNext& next)
++    {
++        char szAim[160];
++        mbRelease = false;
++        mbLob = next.bLob;
++        if (next.fAim != 0.0f)
++        {
++            mfAim = next.fAim;
++            snprintf(szAim, sizeof(szAim), "aims at the %s y side", mfAim < 0.0f ? "-" : "+");
++        }
++        else
++        {
++            mfAim = ChoosePilotShotAim(pFielder, szAim, sizeof(szAim));
++        }
++        int nAction = pFielder->m_eActionState;
++        mbOneTouch = false;
++        mbVolley = false;
++        DesireReceivePass* pReceive = GetPilotReception(pFielder);
++        if (pReceive != NULL)
++        {
++            if (!pReceive->CanPilotRequestOneTouch())
++            {
++                return false;
++            }
++            pReceive->RequestOneTouchShot(mbLob);
++            if (!pReceive->IsOneTouchShot())
++            {
++                return false;
++            }
++            mbOneTouch = true;
++            SetPilotShotAim(pFielder, mfAim);
++            const nlVector3& v3Contact = pReceive->GetBallContactPosition();
++            PilotNote(pFielder, "a %sone-timer at the contact (%.1f, %.1f) in %.2f s%s, %.1f from the goal, charge %.1f -> "
++                "%.1f, %s", mbLob ? "lob " : "", v3Contact.x, v3Contact.y, g_pBall->m_tPassTargetTimer.GetSeconds(),
++                pReceive->meDesireSubState == RECEIVE_PASS_ANIMATION ? " (late: the reception animation runs)" : "",
++                GetCarrierDistance(v3Contact, pFielder->m_pTeam->GetOtherNet()->m_v3NetLocation),
++                GetBallChargeValue(g_pBall, 0), GetBallChargeAfterShot(pFielder), szAim);
++            return true;
++        }
++        if (g_pBall->m_pOwner != pFielder)
++        {
++            SetPilotShotAim(pFielder, mfAim);
++            pFielder->InitActionLooseBallShot(mbLob);
++            if (pFielder->m_eActionState != ACTION_LOOSE_BALL_SHOT)
++            {
++                SetPilotShotAim(pFielder, 0.0f);
++                return false;
++            }
++            mbVolley = true;
++            PilotNote(pFielder, "%s the loose ball (%.1f, %.1f, height %.1f), %.1f from the goal, charge %.1f -> %.1f, %s; "
++                "keeps control until the kick",
++                mbLob ? "lobs" : "shoots", g_pBall->m_v3Position.x, g_pBall->m_v3Position.y, g_pBall->m_v3Position.z,
++                GetCarrierGoalDistance(pFielder), GetBallChargeValue(g_pBall, 0), GetBallChargeAfterShot(pFielder), szAim);
++            return true;
++        }
++        if (pFielder->m_pBall == NULL)
++        {
++            return false;
++        }
++        if (nAction == ACTION_SHOT_WINDUP)
++        {
++            PilotNote(pFielder, "%s released after %.2f s of windup, %.1f from the goal, charge %.1f -> %.1f, %s",
++                mbLob ? "a lob" : "the shot", pFielder->m_pShotMeter->GetTime(), GetCarrierGoalDistance(pFielder), GetBallChargeValue(g_pBall, 0),
++                GetBallChargeAfterShot(pFielder), szAim);
++            return Release(pFielder);
++        }
++        if (nAction != ACTION_RUNNING_WB && nAction != ACTION_NEED_ACTION)
++        {
++            return false;
++        }
++        pFielder->InitActionShotWindup();
++        if (pFielder->m_eActionState != ACTION_SHOT_WINDUP)
++        {
++            return false;
++        }
++        PilotNote(pFielder, "%s (windup, released next tick), %.1f from the goal, %.1f from the goalie, charge %.1f -> "
++                            "%.1f, %s",
++            mbLob ? "a lob tap" : "a tap", GetCarrierGoalDistance(pFielder), GetCarrierGoalieDistance(pFielder), GetBallChargeValue(g_pBall, 0),
++            GetBallChargeAfterShot(pFielder), szAim);
++        mbRelease = true;
++        mnWindupFrame = GetFixedUpdateTask()->GetFrame();
++        return true;
++    }
++
++    virtual bool Update(cFielder* pFielder, float, PilotNext* pNext)
++    {
++        if (mbOneTouch && pFielder->m_pBall == NULL)
++        {
++            SetPilotShotAim(pFielder, mfAim);
++            return false;
++        }
++        if (pFielder->m_pBall == NULL)
++        {
++            return false;
++        }
++        int nAction = pFielder->m_eActionState;
++        if (mbRelease && nAction == ACTION_SHOT_WINDUP && GetFixedUpdateTask()->GetFrame() > mnWindupFrame)
++        {
++            Release(pFielder);
++            return false;
++        }
++        if (nAction == ACTION_RUNNING_WB || nAction == ACTION_NEED_ACTION)
++        {
++            pNext->eState = PILOT_DRIBBLE;
++            pNext->pReason = "the shot did not go";
++            return true;
++        }
++        return false;
++    }
++
++    virtual void Reset()
++    {
++        mbOneTouch = false;
++        mbVolley = false;
++    }
++    // A one-timer keeps control until the contact, a volley until its kick.
++    virtual bool HoldsLooseBall(cFielder* pFielder) const
++    {
++        if (mbVolley)
++        {
++            int nState = (int)g_pBall->meBallState;
++            return pFielder->m_eActionState == ACTION_LOOSE_BALL_SHOT && nState != BALL_STATE_SHOT
++                && nState != BALL_STATE_CHIP_SHOT;
++        }
++        return mbOneTouch && GetPilotReception(pFielder) != NULL;
++    }
++
++private:
++    bool Release(cFielder* pFielder)
++    {
++        mbRelease = false;
++        SetPilotShotAim(pFielder, mfAim);
++        if (mbLob)
++        {
++            pFielder->bIsModified = true;
++        }
++        if (!pFielder->InitActionShot(mbLob, false))
++        {
++            SetPilotShotAim(pFielder, 0.0f);
++            PilotNote(pFielder, "the shot did not start (action %d)", (int)pFielder->m_eActionState);
++            return false;
++        }
++        float fScore = pFielder->m_pShotMeter->m_fScoreValue;
++        PilotNote(pFielder, "%s released: the shot meter's score %.2f, the goal chance %.1f %%", mbLob ? "the lob" : "the shot",
++            fScore, pFielder->GetShotProbability(fScore));
++        return true;
++    }
++
++    float mfAim;
++    bool mbRelease;
++    int mnWindupFrame;
++    bool mbLob;
++    bool mbOneTouch;
++    bool mbVolley;
++};
++
+ // Picks the pass's target again on the tick before the kick.
+ static void RetargetPilotLooseBallPass(cFielder* pFielder);
+ static void RetargetPilotPass(cFielder* pFielder)
+@@ -5679,7 +6829,14 @@ struct PilotMemory
+ };
+ static PilotMemory sPilotMemory[2] = { { -1, PILOT_NONE, 0, PILOT_NONE }, { -1, PILOT_NONE, 0, PILOT_NONE } };
+ static PilotDribble sPilotDribble[2];
++static PilotCharge sPilotCharge[2];
++static PilotShoot sPilotShoot[2];
+ static PilotPass sPilotPass[2];
++// The aim of the pilot's next shot, kept for at most 1 s.
++static float sfPilotShotAim[2];
++static int snPilotShotAimFielder[2] = { -1, -1 };
++static int snPilotShotAimFrame[2];
++static float sPilotShotAimTime = 1.0f;
+ 
+ static PilotState* GetPilotState(int nSide, ePilotState eState)
+ {
+@@ -6103,6 +7260,28 @@ static void RunPilot(cFielder* pFielder, float fDeltaT)
+     }
+ }
+ 
++void SetPilotShotAim(cFielder* pFielder, float fAim)
++{
++    int nSide = pFielder->m_pTeam->m_nSide & 1;
++    sfPilotShotAim[nSide] = fAim;
++    snPilotShotAimFielder[nSide] = fAim != 0.0f ? GetPilotFielderIndex(pFielder) : -1;
++    snPilotShotAimFrame[nSide] = GetFixedUpdateTask()->GetFrame();
++}
++
++bool TakePilotShotAim(cFielder* pFielder, float* pAim)
++{
++    int nSide = pFielder->m_pTeam->m_nSide & 1;
++    if (!IsNightmareCpuOn() || snPilotShotAimFielder[nSide] < 0
++        || snPilotShotAimFielder[nSide] != GetPilotFielderIndex(pFielder)
++        || GetCarrierSeconds(GetFixedUpdateTask()->GetFrame() - snPilotShotAimFrame[nSide]) > sPilotShotAimTime)
++    {
++        return false;
++    }
++    snPilotShotAimFielder[nSide] = -1;
++    *pAim = sfPilotShotAim[nSide];
++    return true;
++}
++
+ DesirePilot::DesirePilot()
+     : Desire(FIELDER_DESIRE_PILOT, UnsetTransitionFunc(g_UnsetTransitionFunc))
+ {
+diff --git a/src/Game/AI/GoalieActions.cpp b/src/Game/AI/GoalieActions.cpp
+index 03f444f29884..dc8ce26f34ff 100644
+--- a/src/Game/AI/GoalieActions.cpp
++++ b/src/Game/AI/GoalieActions.cpp
+@@ -7168,6 +7168,45 @@ void Goalie::InitActionMoveWB()
+     m_pPhysicsCharacter->m_CanCollideWithWall = true;
+ }
+ 
++#if defined(MSCHARGED_TWEAKS)
++// Nightmare CPU: logs the goalie's save decision at a shot, to compare with
++// the pilot's save check.
++static void TraceNightmareSave(Goalie* pGoalie, const char* szWhat, float fTime, bool bFail)
++{
++    if (!IsNightmareTeam(g_pTeams[0]) && !IsNightmareTeam(g_pTeams[1]))
++    {
++        return;
++    }
++    cBall* pBall = g_pBall;
++    cPlayer* pShooter = pBall->m_pShooter;
++    char szSave[200];
++    szSave[0] = '\0';
++    if (fTime > 0.0f)
++    {
++        float fGap = -1.0f;
++        if (pGoalie->mpSaveData != NULL)
++        {
++            nlVector3 v3Gap;
++            nlVec3Sub(v3Gap, pGoalie->mv3LocalContactPosition, pGoalie->mBlendInfo.mv3BlendedSavePos);
++            fGap = nlSqrt(nlVec3LengthSquared(v3Gap), true);
++        }
++        snprintf(szSave, sizeof(szSave), ": contact in %.2f s at (%.2f, %.2f, %.2f) in his frame, save %s%s%s, %.2f "
++            "from it (pulled up to 1.5), the save in %.2f s",
++            fTime, pGoalie->mv3LocalContactPosition.x, pGoalie->mv3LocalContactPosition.y,
++            pGoalie->mv3LocalContactPosition.z, pGoalie->mpSaveData != NULL ? pGoalie->mpSaveData->mszName : "none",
++            bFail ? " (none in time: the fail save)" : "", pGoalie->mBlendInfo.mfStartTime > 0.0f ? ", started late" : "",
++            fGap, pGoalie->mfTimeTilSave);
++    }
++    CarrierLog("goalie [%s] (%.1f, %.1f): save setup: %s%s; the ball (state %d) at (%.1f, %.1f, %.1f), %.1f/s, from %s, "
++               "to (%.1f, %.1f, %.1f), his action %d, should miss %s",
++        pGoalie->m_pTeam->m_nSide == HOME ? "home" : "away", pGoalie->m_DetChar.m_v3Position.x,
++        pGoalie->m_DetChar.m_v3Position.y, szWhat, szSave, (int)pBall->meBallState, pBall->m_v3Position.x,
++        pBall->m_v3Position.y, pBall->m_v3Position.z, nlSqrt(nlVec3LengthSquared(pBall->m_v3Velocity), true),
++        pShooter != NULL ? GetCarrierLabel(pShooter) : "nobody", pBall->m_v3ShotTarget.x, pBall->m_v3ShotTarget.y,
++        pBall->m_v3ShotTarget.z, (int)pGoalie->mGoalieActionState, pGoalie->mbShouldMiss ? "yes" : "no");
++}
++#endif
++
+ #if defined(VERSION_R4QK01)
+ void Goalie::InitActionSaveSetup(bool bCanReposition, bool bCheckLobSave)
+ #else
+@@ -7202,6 +7241,9 @@ void Goalie::InitActionSaveSetup(bool bCanReposition)
+         {
+             mpSkillShooter = 0;
+         }
++#if defined(MSCHARGED_TWEAKS)
++        TraceNightmareSave(this, "none, he cannot act", 0.0f, false);
++#endif
+         return;
+     }
+ 
+@@ -7224,6 +7266,11 @@ void Goalie::InitActionSaveSetup(bool bCanReposition)
+     if (CheckForLobSave(false))
+ #endif
+     {
++#if defined(MSCHARGED_TWEAKS)
++        TraceNightmareSave(this, mGoalieActionState == GOALIEACTION_MISS_CHIP_SHOT ? "the lob save: stumbles"
++                                                                                   : "a lob save",
++            0.0f, false);
++#endif
+         return;
+     }
+ 
+@@ -7328,6 +7375,9 @@ void Goalie::InitActionSaveSetup(bool bCanReposition)
+                                 ->fLobShotStumbleChance))
+                     {
+                         InitActionChipShotStumble(fTimeToContact);
++#if defined(MSCHARGED_TWEAKS)
++                        TraceNightmareSave(this, "the chip: stumbles", 0.0f, false);
++#endif
+                         return;
+                     }
+                 }
+@@ -7340,11 +7390,17 @@ void Goalie::InitActionSaveSetup(bool bCanReposition)
+ 
+         mfTimeTilSave = CalcSaveParameters(
+             fTimeToContact, muSaveType, bFromTakeoff, false);
++#if defined(MSCHARGED_TWEAKS)
++        bool bNightmareFail = mfTimeTilSave < 0.0f;
++#endif
+         if (mfTimeTilSave < 0.0f)
+         {
+             mfTimeTilSave = CalcSaveParameters(
+                 fTimeToContact, muSaveType | 0xFFFC, true, true);
+         }
++#if defined(MSCHARGED_TWEAKS)
++        TraceNightmareSave(this, bFromTakeoff ? "a save from the takeoff" : "a save", fTimeToContact, bNightmareFail);
++#endif
+ 
+         float fMilestone2 = mBlendInfo.mfMilestoneTime[2];
+         if (mbShouldMiss)
+@@ -7408,6 +7464,8 @@ void Goalie::InitActionSaveSetup(bool bCanReposition)
+         return;
+     }
+ 
++#if defined(MSCHARGED_TWEAKS)
++    TraceNightmareSave(this, "none, the ball does not meet his plane in front of the goal line", 0.0f, false);
+ #endif
+     InitActionMove(false);
+ }

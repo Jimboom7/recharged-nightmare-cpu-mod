@@ -1,0 +1,1180 @@
+Subject: Nightmare CPU: Deke and Shell
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+The pilot's Deke (1003), Boo's deke and the teleport included, and the
+Shell: the threats they answer (on a dribble way, standing), their
+evaluators and states.
+
+diff --git a/include/Game/AI/Pilot.h b/include/Game/AI/Pilot.h
+index e23d7cf3937f..b657f2252dc4 100644
+--- a/include/Game/AI/Pilot.h
++++ b/include/Game/AI/Pilot.h
+@@ -124,6 +124,8 @@ float GetBallChargeAfterShot(cFielder* pFielder);
+ // The aim of the pilot's next shot (-1 or 1), set by the Shoot and taken once.
+ void SetPilotShotAim(cFielder* pFielder, float fAim);
+ bool TakePilotShotAim(cFielder* pFielder, float* pAim);
++// Boo's deke direction instead of the original one; false to keep it.
++bool ChoosePilotBooDeke(cFielder* pFielder, unsigned short aOriginal, unsigned short* pDirection);
+ // The chance that nothing hits him standing on a spot until fBy.
+ float GetPilotSpotChance(cFielder* pFielder, const nlVector3& v3Spot, float fReactFrom, float fBy, char* szWhat,
+     int nWhatSize);
+diff --git a/src/Game/AI/DesireDeke.cpp b/src/Game/AI/DesireDeke.cpp
+index 3c9a7473faff..f3e2c42637b0 100644
+--- a/src/Game/AI/DesireDeke.cpp
++++ b/src/Game/AI/DesireDeke.cpp
+@@ -10,6 +10,9 @@
+ #include "Game/Team.h"
+ #include "NL/nlMath.inl"
+ #include "Game/DebugWriteCache.h"
++#if defined(MSCHARGED_TWEAKS)
++#include "Game/AI/Pilot.h"
++#endif
+ 
+ static unsigned short sDesireDekeType = DEBUG_TYPE_NONE;
+ 
+@@ -187,6 +190,8 @@ void DesireDeke::Update(DesireUpdate* update, float)
+             }
+         }
+     }
++#if defined(MSCHARGED_TWEAKS)
++    ChoosePilotBooDeke(m_pFielder, direction, &direction);
+ #endif
+     m_pFielder->InitActionDeke(direction);
+ }
+diff --git a/src/Game/AI/DesireRunToNet.cpp b/src/Game/AI/DesireRunToNet.cpp
+index a20ad859a8b1..439069f6aec7 100644
+--- a/src/Game/AI/DesireRunToNet.cpp
++++ b/src/Game/AI/DesireRunToNet.cpp
+@@ -193,12 +193,46 @@ static float sDangerSafetyBuffer = 0.0f;
+ // the deke's reaction time.
+ static float sSlideBallReach = 0.8f;
+ static float sDangerLookAhead = 1.0f;
++static float sDekeReactionTime = 0.15f;
++// Boo's intangible deke dodges a tackle this close.
++static float sBooDekeReactionTime = 0.05f;
+ // Below level 5 a tackle is seen up to this much later per level.
+ static float sDangerLatePerLevel = 0.02f;
++// The teleport's timing: when he appears at the landing and when he can act.
++static float sTeleportAppearTime = 0.52f;
++static float sTeleportActTime = 0.62f;
++// His speed when he can act after a teleport.
++static float sTeleportRunOnSpeed = 3.0f;
++// A teleport's run on is also judged in its own direction when it is this far
++// off the goal's.
++static unsigned short sTeleportRunOnSpread = 0x1555; // 30 degrees
++// A teleport is sure to get away when the first hit on him comes this late.
++static float sTeleportGate = 0.45f;
++// Below the gate its chance falls to none over this time.
++static float sTeleportStartRamp = 0.1f;
++// A charged ball is worth more in a teleport that gets far toward the goal.
++static float sEvTeleportCharge = 0.05f;
++static float sEvTeleportChargeFrom = 1.5f;
++static float sEvTeleportChargeTo = 3.0f;
++static float sEvTeleportChargeGain = 5.0f;
++// The goalie must be this far from a teleport's landing.
++static float sTeleportGoalieClear = 4.0f;
+ // A pass needs this long from the decision to leave the foot.
+ static const float sPassReleaseTime = 0.1f;
+ // The ball cannot be taken this long after a pass.
+ static const float sPassNoPickupTime = 0.1f;
++// Escaping a slide: the time keeping his motion, the clearance and his least speed.
++static float sOutrunTurnTime = 0.1f;
++static float sOutrunMargin = 0.8f;
++static float sOutrunMinSpeed = 0.8f;
++static float sShellThrowTime = 0.2f;
++static float sShellMargin = 0.1f;
++// A shell is thrown at most once a second.
++static float sShellCooldown = 1.0f;
++// Boo's deke: its distance, its time and the room it needs from the goalie.
++static float sBooDekeDistance = 2.5f;
++static float sBooDekeTime = 0.2f;
++static float sBooDekeSpace = 2.5f;
+ 
+ // Shot: style x ball charge x shooter x goal distance x cover + item; a miss
+ // costs the ball. The style factors:
+@@ -250,6 +284,8 @@ static float sEvQuickestShare = 0.05f;
+ static float sEvRelayValue = 0.025f;
+ static float sEvRelayNowSure = 0.1f;
+ static float sEvRelayNowFade = 0.3f;
++// A spin deke can be hit at its end.
++static float sSpinDekeTime = 0.35f;
+ // Another action needs this much more EV than the current one; the way the
+ // Dribble runs gets a small bonus.
+ static float sEvSwitchMargin = 0.01f;
+@@ -518,6 +554,8 @@ static float sBobombBlastExtra = 0.1f;
+ extern float gSmallBobombExplosionRadius;
+ extern float gMediumBobombExplosionRadius;
+ extern float gLargeBobombExplosionRadius;
++// A deke that moves him sideways dodges an item this long before the contact.
++static float sItemDekeLead = 0.3f;
+ 
+ struct CarrierItem
+ {
+@@ -2637,6 +2675,64 @@ static float GetCarrierGoalieDistance(cFielder* pFielder)
+         pFielder->m_pTeam->GetOtherTeam()->GetGoalie()->m_DetChar.m_v3Position);
+ }
+ 
++// Whether the deke is ready; only Boo's has a cooldown.
++static bool IsCarrierDekeReady(cFielder* pFielder)
++{
++    return pFielder->mtPostDekeTimer.m_uPackedTime == 0;
++}
++
++// A shell in the team's item slots, when an item can be thrown and the last
++// shell is a second ago (POWER_UP_NONE: none).
++static int GetCarrierShell(cFielder* pFielder, int nLastShellFrame)
++{
++    int nSince = GetFixedUpdateTask()->GetFrame() - nLastShellFrame;
++    if ((nSince >= 0 && GetCarrierSeconds(nSince) < sShellCooldown) || !CanUsePowerup(pFielder, -1)
++        || GetFielderDesire(pFielder, FIELDER_DESIRE_USE_POWERUP) == NULL)
++    {
++        return POWER_UP_NONE;
++    }
++    for (int i = 0; i < 2; i++)
++    {
++        int nType = pFielder->m_pTeam->GetPowerUpByIndex(i).eType;
++        if (nType >= POWER_UP_GREEN_SHELL && nType <= POWER_UP_FREEZE_SHELL)
++        {
++            return nType;
++        }
++    }
++    return POWER_UP_NONE;
++}
++
++static float GetCarrierShellLead(cFielder* pFielder, cFielder* pThreat)
++{
++    return sShellThrowTime
++        + GetCarrierDistance(pFielder->m_DetChar.m_v3Position, pThreat->m_DetChar.m_v3Position)
++        / GetShellSpeed(pFielder->GetTweaks())
++        + sShellMargin;
++}
++
++extern float gDekeDirectionSpread;
++
++// The teleport's landing in a direction; false when off the field.
++static bool GetCarrierTeleportLanding(cFielder* pFielder, unsigned short aDirection, nlVector3* pLanding)
++{
++    float fCos;
++    float fSin;
++    nlSinCos(&fSin, &fCos, aDirection);
++    float fDistance = pFielder->GetDekeDistance();
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    nlVec3Set(*pLanding, v3Position.x + fDistance * fCos, v3Position.y + fDistance * fSin, 0.0f);
++    return fabsf(pLanding->x) < fabsf(cField::GetGoalLineX(1U)) - 1.0f
++        && fabsf(pLanding->y) < fabsf(cField::GetSidelineY(1U)) - 1.0f;
++}
++
++// Whether a teleport may land on a spot: the goalie far enough and no item there.
++static bool IsCarrierTeleportLandingClear(cFielder* pFielder, const nlVector3& v3Landing)
++{
++    return GetCarrierDistance(v3Landing, pFielder->m_pTeam->GetOtherTeam()->GetGoalie()->m_DetChar.m_v3Position)
++        >= sTeleportGoalieClear
++        && IsCarrierLandingItemClear(pFielder, v3Landing, sTeleportAppearTime);
++}
++
+ // The first item that would touch the carrier, and the way out of its path.
+ struct CarrierItemThreat
+ {
+@@ -2721,6 +2817,36 @@ static float GetCarrierSegmentDistance(const nlVector3& v3Point, const nlVector3
+     return nlSqrt(fX * fX + fY * fY, true);
+ }
+ 
++static bool IsBooDekeThroughGoalie(cFielder* pFielder, const nlVector3& v3Landing)
++{
++    Goalie* pGoalie = pFielder->m_pTeam->GetOtherTeam()->GetGoalie();
++    if (pGoalie == NULL)
++    {
++        return false;
++    }
++    return GetCarrierSegmentDistance(pGoalie->m_DetChar.m_v3Position, pFielder->m_DetChar.m_v3Position, v3Landing)
++        < GetCarrierWidth(pFielder) + pGoalie->m_pAvoidableObject->GetRadius();
++}
++
++static bool GetBooDekeLanding(cFielder* pFielder, unsigned short aDirection, nlVector3* pLanding)
++{
++    float fCos;
++    float fSin;
++    nlSinCos(&fSin, &fCos, aDirection);
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    nlVec3Set(*pLanding, v3Position.x + sBooDekeDistance * fCos, v3Position.y + sBooDekeDistance * fSin, 0.0f);
++    Goalie* pGoalie = pFielder->m_pTeam->GetOtherTeam()->GetGoalie();
++    if (pGoalie != NULL
++        && GetCarrierDistance(*pLanding, pGoalie->m_DetChar.m_v3Position) - GetCarrierWidth(pFielder)
++                - pGoalie->m_pAvoidableObject->GetRadius()
++            < sBooDekeSpace)
++    {
++        return false;
++    }
++    return fabsf(pLanding->x) < fabsf(cField::GetGoalLineX(1U)) - 1.0f
++        && fabsf(pLanding->y) < fabsf(cField::GetSidelineY(1U)) - 1.0f && !IsBooDekeThroughGoalie(pFielder, *pLanding);
++}
++
+ // When a tackle reaches the carrier as he sees it: up to a tick per level late
+ // below level 5.
+ static float SeeDanger(cFielder* pFielder, PilotReaction* pReaction, cFielder* pThreat, bool bAttack, float fDanger,
+@@ -3714,6 +3840,43 @@ float EvPressure(float fHit)
+     return 1.0f - EvRamp(fHit, 0.0f, sEvPressureFree);
+ }
+ 
++// How much of a threat his deke answers (0: none) and how early it starts.
++static float GetPilotDekeAnswer(cFielder* pFielder, const PilotThreat& threat, float fCharge, float* pLead)
++{
++    eCharacterClass eClass = pFielder->GetCharacterClass();
++    *pLead = sDekeReactionTime;
++    if (threat.bGoalie || (threat.pOpponent == NULL && threat.pItem == NULL))
++    {
++        return 0.0f;
++    }
++    if (eClass == BOO)
++    {
++        *pLead = sBooDekeReactionTime;
++        return sEvAnswerBoo;
++    }
++    if (pFielder->HasTeleportDeke())
++    {
++        *pLead = sTeleportGate;
++        return 0.0f;
++    }
++    if (threat.pItem == NULL)
++    {
++        return sEvAnswerDeke;
++    }
++    if (eClass == YOSHI)
++    {
++        return sEvAnswerBoo;
++    }
++    bool bSideways = eClass == MARIO || eClass == LUIGI || eClass == PEACH || eClass == TOAD || eClass == KOOPA
++        || eClass == SHYGUY || eClass == DIDDYKONG;
++    if (bSideways && !threat.bHoming)
++    {
++        *pLead = sItemDekeLead;
++        return sEvAnswerItem;
++    }
++    return 0.0f;
++}
++
+ // A receiver's deke against a tackle on his run on.
+ static float GetPilotReceiverAnswer(cFielder* pReceiver, float fCharge, float fAct, float fRunFree,
+     float fDekeBack = -1.0f)
+@@ -4763,6 +4926,30 @@ void SetPilotOptionWhy(PilotOption* pOption, const char* format, ...)
+     va_end(args);
+ }
+ 
++// Throws a shell at an opponent, as the script does.
++static void ThrowCarrierShell(cFielder* pFielder, PilotReaction* pReaction, cFielder* pThreat, int nShell,
++    const char* pThreatText)
++{
++    static const char* sShells[] = { "green shell", "red shell", "spiny shell", "freeze shell" };
++    PilotNote(pFielder, "throws a %s at %s", sShells[nShell], pThreatText);
++    FuzzyVariantCollection params;
++    params.Set(14, FuzzyVariant((cPlayer*)pThreat));
++    params.Set(15, FuzzyVariant(FT_INT, nShell));
++    ActivateConcurrentState(pFielder->m_pAIContext->mScriptMachine, FIELDER_DESIRE_USE_POWERUP, &params, true);
++    pReaction->nLastShellFrame = GetFixedUpdateTask()->GetFrame();
++    pReaction->pShellTarget = pThreat;
++    pReaction->fShellReach = GetCarrierShellLead(pFielder, pThreat);
++}
++
++// Whether a shell the pilot threw at this opponent is still flying.
++static bool IsCarrierShellFlying(cFielder* pFielder, cFielder* pOpponent)
++{
++    PilotReaction* pReaction = GetCarrierReaction(pFielder);
++    int nSince = GetFixedUpdateTask()->GetFrame() - pReaction->nLastShellFrame;
++    return pOpponent != NULL && pOpponent == pReaction->pShellTarget && nSince >= 0
++        && GetCarrierSeconds(nSince) < sShellCooldown;
++}
++
+ // Each side's rated passes: ground and lob per teammate.
+ struct PilotPassCache
+ {
+@@ -4797,6 +4984,7 @@ static float sEvReceiveChargeStep = 0.05f;
+ static float sEvTeleportGain = 0.5f;
+ static float sEvPassTeleportGate = 0.2f;
+ static float sEvRelayCharge = 0.5f;
++static float GetPilotTeleportDistance(float fCharge);
+ 
+ // The best pass and teleport a pilot could make now; at a later end they
+ // count less the further away it is.
+@@ -5418,6 +5606,139 @@ bool ChoosePilotPass(cFielder* pPasser, const nlVector3& v3From, float fDelay, b
+     return pPick->pTarget != NULL;
+ }
+ 
++// The first tackle or item on a Dribble way, as the carrier sees it.
++static bool GetPilotWayThreat(cFielder* pFielder, const DribbleWay& way, bool bSee, PilotThreat* pThreat)
++{
++    pThreat->pOpponent = NULL;
++    pThreat->pItem = NULL;
++    pThreat->fContact = 99.0f;
++    pThreat->fCertain = 99.0f;
++    pThreat->bUnderWay = false;
++    pThreat->bHoming = false;
++    pThreat->bShelled = false;
++    pThreat->bGoalie = false;
++    pThreat->szWhat[0] = '\0';
++    bool bItem = way.pItem != NULL && way.fItem < way.fTackle;
++    if (bItem)
++    {
++        pThreat->pItem = way.pItem;
++        pThreat->fContact = way.fItem;
++        pThreat->bHoming = way.pItem->m_eType == POWER_UP_RED_SHELL && way.pItem->m_pTarget == pFielder;
++        snprintf(pThreat->szWhat, sizeof(pThreat->szWhat), "a %s at (%.1f, %.1f)%s, contact in %.2f s",
++            GetCarrierItemName(way.pItem), way.pItem->m_v3Position.x, way.pItem->m_v3Position.y,
++            pThreat->bHoming ? " homing on him" : "", way.fItem);
++        return true;
++    }
++    if (way.pTackle == NULL || way.fTackle >= 99.0f)
++    {
++        return false;
++    }
++    pThreat->pOpponent = way.pTackle;
++    pThreat->bUnderWay = way.bTackleUnderWay;
++    pThreat->bShelled = IsCarrierShellFlying(pFielder, way.pTackle);
++    float fLate = 0.0f;
++    pThreat->fContact = bSee
++        ? SeeDanger(pFielder, GetCarrierReaction(pFielder), way.pTackle, way.bTackleUnderWay, way.fTackle, &fLate)
++        : way.fTackle;
++    snprintf(pThreat->szWhat, sizeof(pThreat->szWhat), "%s %s, contact in %.2f s%s", GetCarrierLabel(way.pTackle),
++        way.bTackleUnderWay ? (way.pTackle->IsSlideAttacking() ? "slides at him" : "hits at him")
++                            : "could tackle him",
++        way.fTackle, pThreat->bShelled ? " (a shell flies at him)" : "");
++    if (fLate > 0.0f)
++    {
++        int nLength = (int)strlen(pThreat->szWhat);
++        snprintf(pThreat->szWhat + nLength, sizeof(pThreat->szWhat) - nLength, " (seen %.2f s late)", fLate);
++    }
++    return true;
++}
++
++// The first tackle or item on the carrier standing in a windup.
++static bool GetPilotStandingThreat(cFielder* pFielder, PilotThreat* pThreat)
++{
++    pThreat->pOpponent = NULL;
++    pThreat->pItem = NULL;
++    pThreat->fContact = 99.0f;
++    pThreat->fCertain = 99.0f;
++    pThreat->bUnderWay = false;
++    pThreat->bHoming = false;
++    pThreat->bShelled = false;
++    pThreat->bGoalie = false;
++    pThreat->szWhat[0] = '\0';
++    cFielder* pOpponent;
++    bool bAttack;
++    float fDanger = GetCarrierDanger(pFielder, &pOpponent, &bAttack);
++    CarrierItemThreat item;
++    bool bItem = GetCarrierItemThreat(pFielder, &item);
++    if (bItem && (pOpponent == NULL || item.fContact < fDanger))
++    {
++        pThreat->pItem = item.pItem;
++        pThreat->fContact = item.fContact;
++        pThreat->bHoming = item.bHoming;
++        snprintf(pThreat->szWhat, sizeof(pThreat->szWhat), "%s", item.szWhat);
++        return true;
++    }
++    if (pOpponent == NULL)
++    {
++        return false;
++    }
++    pThreat->pOpponent = pOpponent;
++    pThreat->bUnderWay = bAttack;
++    pThreat->bShelled = IsCarrierShellFlying(pFielder, pOpponent);
++    float fLate;
++    pThreat->fContact = SeeDanger(pFielder, GetCarrierReaction(pFielder), pOpponent, bAttack, fDanger, &fLate);
++    snprintf(pThreat->szWhat, sizeof(pThreat->szWhat), "%s %s, contact in %.2f s%s%s", GetCarrierLabel(pOpponent),
++        bAttack ? (pOpponent->IsSlideAttacking() ? "slides at him" : "hits at him") : "could slide at him", fDanger,
++        fLate > 0.0f ? " (seen late)" : "", pThreat->bShelled ? " (a shell flies at him)" : "");
++    return true;
++}
++
++// The first hit if he stood still, including the goalie rushing out.
++static bool GetPilotStandThreat(cFielder* pFielder, bool bGoalieRush, PilotThreat* pThreat)
++{
++    pThreat->pOpponent = NULL;
++    pThreat->pItem = NULL;
++    pThreat->bUnderWay = false;
++    pThreat->bHoming = false;
++    pThreat->bShelled = false;
++    pThreat->bGoalie = false;
++    CarrierHit hit;
++    char szFirst[96];
++    pThreat->fContact = GetCarrierEarliestHit(pFielder, pFielder->m_DetChar.m_v3Position, v3Zero, true, NULL, 0, &hit,
++        szFirst, sizeof(szFirst));
++    pThreat->pOpponent = hit.pOpponent;
++    pThreat->pItem = hit.pItem;
++    pThreat->bUnderWay = hit.bUnderWay;
++    pThreat->fCertain = hit.fItem;
++    for (int i = 0; i < hit.nArrivals; i++)
++    {
++        const OpponentArrival& arrival = hit.aArrivals[i];
++        pThreat->fCertain
++            = arrival.bUnderWay && arrival.fFast < pThreat->fCertain ? arrival.fFast : pThreat->fCertain;
++    }
++    pThreat->bShelled = IsCarrierShellFlying(pFielder, hit.pOpponent);
++    snprintf(pThreat->szWhat, sizeof(pThreat->szWhat), "the first hit standing %s", szFirst);
++    Goalie* pGoalie = pFielder->m_pTeam->GetOtherTeam()->GetGoalie();
++    if (bGoalieRush && pGoalie != NULL)
++    {
++        float fGap = GetCarrierDistance(pFielder->m_DetChar.m_v3Position, pGoalie->m_DetChar.m_v3Position)
++            - GetCarrierWidth(pFielder) - pGoalie->m_pAvoidableObject->GetRadius() - sGoalieInterceptReach;
++        float fTime = (fGap > 0.0f ? fGap : 0.0f) / sGoalieInterceptSpeed;
++        pThreat->fCertain = fTime < pThreat->fCertain ? fTime : pThreat->fCertain;
++        if (fTime < pThreat->fContact)
++        {
++            pThreat->fContact = fTime;
++            pThreat->pOpponent = NULL;
++            pThreat->pItem = NULL;
++            pThreat->bUnderWay = true;
++            pThreat->bShelled = false;
++            pThreat->bGoalie = true;
++            snprintf(pThreat->szWhat, sizeof(pThreat->szWhat), "the goalie rushes out at him, %.1f away: contact in %.2f s",
++                GetCarrierGoalieDistance(pFielder), fTime);
++        }
++    }
++    return pThreat->pOpponent != NULL || pThreat->pItem != NULL || pThreat->bGoalie;
++}
++
+ // The evaluators of the actions with the ball (PilotValue.h).
+ 
+ // Pass: the best pass to a teammate, rated every few ticks and at once under threat.
+@@ -5833,7 +6154,535 @@ public:
+     }
+ };
+ 
++// Deke: valued by the situation where the deke leaves him. Boo and the
++// teleporters judge landings around them; a tackle within the deke's lead is
++// dodged. The landing step:
++static unsigned short sEvDekeStep = 0x1555; // 30 degrees
++
++// The earliest hit on a teleporter during the startup, standing where he is.
++static float sTeleportVanishTime = 0.42f;
++
++static float GetPilotTeleportStand(cFielder* pFielder, CarrierHit* pHit)
++{
++    static DribblePath sPath;
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    const nlVector3& v3Motion = v3Zero;
++    int nPoints = (int)(sTeleportGate / fTick + 0.5f) + 2;
++    sPath.nPoints = nPoints < DRIBBLE_PATH_POINTS ? nPoints : DRIBBLE_PATH_POINTS;
++    sPath.nWall = -1;
++    sPath.fMaxSpeed = nlSqrt(v3Motion.x * v3Motion.x + v3Motion.y * v3Motion.y, true);
++    float fX = v3Position.x;
++    float fY = v3Position.y;
++    for (int n = 0; n < sPath.nPoints; n++)
++    {
++        sPath.afX[n] = fX;
++        sPath.afY[n] = fY;
++        float fShare = 1.0f - (float)(n + 1) * fTick / sTeleportVanishTime;
++        fShare = fShare > 0.0f ? fShare : 0.0f;
++        fX += fTick * fShare * v3Motion.x;
++        fY += fTick * fShare * v3Motion.y;
++    }
++    nlVec3Set(sPath.v3EndVelocity, 0.0f, 0.0f, 0.0f);
++    cFielder* pWho;
++    float fFirst = GetDribblePathHit(pFielder, v3Position, sPath, NULL, sReactCarrier, 0.0f, &pWho);
++    pHit->pOpponent = pWho;
++    pHit->pItem = NULL;
++    pHit->bUnderWay = pWho != NULL && (pWho->IsSlideAttacking() || pWho->m_eActionState == ACTION_HIT);
++    return fFirst;
++}
++
++static float GetPilotTeleportDistance(float fCharge);
++
++// The teleport's charge term for a run ending at v3End.
++static float GetPilotTeleportChargeUse(const PilotSituation& s, const DribbleGoal& goal, const nlVector3& v3End)
++{
++    const nlVector3& v3Position = s.pFielder->m_DetChar.m_v3Position;
++    return sEvTeleportCharge * EvRamp(s.fCharge, sEvTeleportChargeFrom, sEvTeleportChargeTo)
++        * EvRamp(GetDribbleProgress(goal, v3Position, v3End.x, v3End.y), 0.0f, sEvTeleportChargeGain);
++}
++
++struct PilotDekePlan
++{
++    int nFrame;
++    bool bFound;
++    float fEv;
++    bool bDirection;
++    unsigned short aDirection;
++    nlVector3 v3Landing;
++    // Where its run on ends.
++    nlVector3 v3End;
++    float fHit;
++    float fLose;
++    float fAnswers;
++    float fOpen;
++    float fBoost;
++    bool bDodged;
++    char szHit[120];
++    // What the best next action at the landing adds over running on, and which.
++    float fNext;
++    const char* pThen;
++    // The chance the teleport vanishes before the first hit on him standing.
++    float fStart;
++    float fStand;
++    char szStand[80];
++    // The chance he keeps the ball at the landing, and his first hit there.
++    float fKeep;
++    float fLandFree;
++    char szLand[120];
++};
++static PilotDekePlan sPilotDekePlan[2] = { { -1 }, { -1 } };
++
++// The chance the teleport vanishes before the first hit on him.
++static float GetPilotTeleportStartChance(cFielder* pFielder, float* pStand, CarrierHit* pHit)
++{
++    *pStand = GetPilotTeleportStand(pFielder, pHit);
++    if (pHit->bUnderWay && *pStand < sTeleportGate)
++    {
++        return 0.0f;
++    }
++    return GetPilotTeleportChance(*pStand, -1.0f);
++}
++
++class PilotDekeEvaluator : public PilotEvaluator
++{
++public:
++    virtual int GetAction() const { return PILOT_ACTION_DEKE; }
++    virtual const char* GetName() const { return "Deke"; }
++
++    virtual bool IsPossible(const PilotSituation& s, const char** ppWhyNot)
++    {
++        cFielder* pFielder = s.pFielder;
++        int nAction = pFielder->m_eActionState;
++        if (pFielder->m_pBall == NULL || (nAction != ACTION_RUNNING_WB && nAction != ACTION_SHOT_WINDUP))
++        {
++            *ppWhyNot = "not able to deke now";
++            return false;
++        }
++        if (!s.bDekeReady)
++        {
++            *ppWhyNot = "his deke is not back";
++            return false;
++        }
++        if (pFielder->HasTeleportDeke())
++        {
++            static char sszStand[2][120];
++            char* szStand = sszStand[pFielder->m_pTeam->m_nSide & 1];
++            CarrierHit hit;
++            float fStand;
++            if (GetPilotTeleportStartChance(pFielder, &fStand, &hit) < 0.001f)
++            {
++                snprintf(szStand, sizeof(sszStand[0]), "a hit before the teleport (%.2f s on him standing, by %s%s; "
++                    "none from %.2f s, sure from %.2f s)", fStand,
++                    hit.pOpponent != NULL ? GetCarrierLabel(hit.pOpponent)
++                        : hit.pItem != NULL ? GetCarrierItemName(hit.pItem) : "none",
++                    hit.bUnderWay ? ", under way" : "", sTeleportGate - sTeleportStartRamp, sTeleportGate);
++                *ppWhyNot = szStand;
++                return false;
++            }
++            PlayerTweaks* pTweaks = pFielder->GetTweaks();
++            float fSpeed = pFielder->m_DetChar.m_fActualSpeed;
++            float fRunSpeed = pFielder->GetRunningSpeed();
++            float fAccel = GetRunWBAccel(pTweaks);
++            float fAccelTime = fRunSpeed > fSpeed && fAccel > 0.01f ? (fRunSpeed - fSpeed) / fAccel : 0.0f;
++            float fRun = GetOpponentRunDistance(sTeleportActTime, fSpeed < fRunSpeed ? fSpeed : fRunSpeed, fRunSpeed,
++                fAccel, fAccelTime);
++            float fReach = GetPilotTeleportDistance(s.fCharge);
++            if (fReach < fRun)
++            {
++                snprintf(szStand, sizeof(sszStand[0]), "~the teleport's %.1f (charge %.1f) shorter than his run in its "
++                    "time (%.1f)", fReach, s.fCharge, fRun);
++                *ppWhyNot = szStand;
++                return false;
++            }
++        }
++        return true;
++    }
++
++    virtual void Evaluate(const PilotSituation& s, PilotOption* pOption)
++    {
++        PilotDekePlan& plan = sPilotDekePlan[s.pFielder->m_pTeam->m_nSide & 1];
++        int nSince = s.nFrame - plan.nFrame;
++        bool bNear = s.bThreat && s.threat.fContact < sEvThreatNear;
++        if (plan.nFrame < 0 || nSince < 0 || nSince >= sDribbleRecheckTicks + s.nLevelsBelowTop
++            || (nSince > 0 && (bNear || (s.pView != NULL && s.pView->bJudged))))
++        {
++            Judge(s, &plan);
++        }
++        Fill(s, plan, pOption);
++    }
++
++    virtual bool Confirm(const PilotSituation& s, PilotOption* pOption)
++    {
++        PilotDekePlan& plan = sPilotDekePlan[s.pFielder->m_pTeam->m_nSide & 1];
++        if (plan.nFrame != s.nFrame)
++        {
++            Judge(s, &plan);
++            pOption->nTerms = 0;
++            Fill(s, plan, pOption);
++        }
++        return pOption->bPossible;
++    }
++
++    // Values one landing: dribbling on from it, kept by the chance that nobody
++    // hits him there first. Keeps the best in *pPlan.
++    static void Value(const PilotSituation& s, unsigned short aDirection, bool bDirection, const nlVector3& v3Landing,
++        PilotEnd& end, float fBoost, bool bDodged, PilotDekePlan* pPlan, float fLandFree, float fKeep,
++        const char* szLand, const char* szWho)
++    {
++        cFielder* pFielder = s.pFielder;
++        PilotEndParts parts;
++        float fEnd = EvPilotEnd(pFielder, end, &parts);
++        const PilotEndRun& run = end.run;
++        const nlVector3& v3On = parts.bRun ? run.v3End : end.v3Spot;
++        if (pFielder->HasTeleportDeke())
++        {
++            DribbleGoal goal;
++            GetDribbleGoal(pFielder, &goal);
++            fBoost = GetPilotTeleportChargeUse(s, goal, v3On);
++        }
++        float fEv = EvPilotKept(fKeep, fEnd + fBoost, parts.fRisk);
++        if (!pPlan->bFound || fEv > pPlan->fEv)
++        {
++            pPlan->bFound = true;
++            pPlan->fEv = fEv;
++            pPlan->bDirection = bDirection;
++            pPlan->aDirection = aDirection;
++            pPlan->v3Landing = v3Landing;
++            pPlan->v3End = v3On;
++            pPlan->fHit = !parts.bRun ? end.fHit : run.fHit < 90.0f ? run.fHit - end.fArrive : 99.0f;
++            pPlan->fLose = parts.fLose;
++            pPlan->fOpen = parts.fOpenLag;
++            pPlan->fAnswers = parts.fAnswers;
++            pPlan->fBoost = fBoost;
++            pPlan->bDodged = bDodged;
++            pPlan->fNext = parts.next.fBest - parts.next.fRun;
++            pPlan->pThen = parts.next.pThen;
++            pPlan->fKeep = fKeep;
++            pPlan->fLandFree = fLandFree;
++            snprintf(pPlan->szLand, sizeof(pPlan->szLand), "%s", szLand != NULL ? szLand : "none");
++            snprintf(pPlan->szHit, sizeof(pPlan->szHit), "%s",
++                !parts.bRun ? szWho
++                    : run.pHit != NULL ? GetCarrierLabel(run.pHit)
++                    : run.pItem != NULL ? GetCarrierItemName(run.pItem)
++                    : run.fHit < 90.0f ? "the goalie"
++                                       : "none");
++        }
++    }
++
++    static void Judge(const PilotSituation& s, PilotDekePlan* pPlan)
++    {
++        cFielder* pFielder = s.pFielder;
++        const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++        float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++        bool bBoo = pFielder->GetCharacterClass() == BOO;
++        bool bTeleport = pFielder->HasTeleportDeke();
++        pPlan->nFrame = s.nFrame;
++        pPlan->bFound = false;
++        float fLead;
++        float fAnswer = s.bThreat ? GetPilotDekeAnswer(pFielder, s.threat, s.fCharge, &fLead) : 0.0f;
++        bool bDodged = fAnswer > 0.0f && s.threat.fContact <= fLead + fTick
++            && (s.threat.pItem != NULL || s.threat.bUnderWay);
++        cFielder* pDodged = bDodged ? s.threat.pOpponent : NULL;
++        float fDekeTime = bBoo ? sBooDekeTime : bTeleport ? sTeleportActTime : sSpinDekeTime;
++        float fAgain = 99.0f;
++        if (pDodged != NULL)
++        {
++            fAgain = GetOpponentFreeTime(pDodged) - fDekeTime;
++        }
++        float fItemsFrom = bDodged && s.threat.pItem != NULL ? fDekeTime : 0.0f;
++        pPlan->fStart = 1.0f;
++        pPlan->fStand = 99.0f;
++        pPlan->szStand[0] = '\0';
++        if (bTeleport)
++        {
++            CarrierHit stand;
++            pPlan->fStart = GetPilotTeleportStartChance(pFielder, &pPlan->fStand, &stand);
++            snprintf(pPlan->szStand, sizeof(pPlan->szStand), "%s", stand.pOpponent != NULL ? GetCarrierLabel(stand.pOpponent)
++                    : stand.pItem != NULL ? GetCarrierItemName(stand.pItem) : "none");
++        }
++        if (!bBoo && !bTeleport)
++        {
++            CarrierHit hit;
++            float fHit = GetCarrierEarliestHit(pFielder, v3Position, v3Zero, true, pDodged != NULL ? &pDodged : NULL,
++                pDodged != NULL ? 1 : 0, &hit, NULL, 0, fItemsFrom, sReactCarrier, fDekeTime);
++            float fKeep = EvChance(hit, fDekeTime);
++            if (fAgain < 0.0f)
++            {
++                const OpponentReaction& reaction = GetOpponentReaction(pDodged, v3Position);
++                float fBack = EvArrivalChance(fDekeTime, fAgain + fDekeTime, fAgain + fDekeTime + reaction.fSlow);
++                fKeep = fBack < fKeep ? fBack : fKeep;
++            }
++            fHit = (fHit < fAgain + fDekeTime ? fHit : fAgain + fDekeTime) - fDekeTime;
++            CarrierItemThreat item;
++            bool bSideways = bDodged && s.threat.pItem != NULL && pFielder->GetCharacterClass() != YOSHI
++                && GetCarrierItemThreat(pFielder, &item);
++            char szSpin[120];
++            snprintf(szSpin, sizeof(szSpin), "%s", hit.pOpponent != NULL ? GetCarrierLabel(hit.pOpponent)
++                    : hit.pItem != NULL ? GetCarrierItemName(hit.pItem) : "none");
++            PilotThreat after;
++            after.pOpponent = hit.pOpponent;
++            after.pItem = hit.pItem;
++            after.fContact = fHit;
++            after.bUnderWay = false;
++            after.bHoming = hit.pItem != NULL && hit.pItem->m_eType == POWER_UP_RED_SHELL
++                && hit.pItem->m_pTarget == pFielder;
++            after.bShelled = hit.pOpponent != NULL && IsCarrierShellFlying(pFielder, hit.pOpponent);
++            after.bGoalie = false;
++            after.szWhat[0] = '\0';
++            unsigned short aSpin = bSideways ? item.aEscape : 0;
++            PilotEnd end;
++            end.v3Spot = v3Position;
++            end.fArrive = fDekeTime;
++            end.aFacing = aSpin;
++            end.fHit = fHit;
++            end.fAnswers = EvAnswers(s, after, false);
++            end.fGoalie = 99.0f;
++            end.fSpeed = -1.0f;
++            end.aMove = aSpin;
++            end.fCharge = GetPilotChargeAfter(s.fCharge, fDekeTime);
++            end.fFree = fHit > 0.0f ? fHit : 0.0f;
++            end.fDekeBack = 99.0f;
++            Value(s, aSpin, bSideways, v3Position, end, 0.0f, bDodged, pPlan, fHit, fKeep, szSpin, szSpin);
++            return;
++        }
++        unsigned short aaDirection[16];
++        float afBound[16];
++        int nCount = 0;
++        for (int n = 0; n * sEvDekeStep < 0x10000 && nCount < 16; n++)
++        {
++            unsigned short aDirection = (unsigned short)(n * sEvDekeStep);
++            nlVector3 v3Landing;
++            if (bTeleport)
++            {
++                GetCarrierTeleportLanding(pFielder, aDirection, &v3Landing);
++            }
++            else
++            {
++                float fCos;
++                float fSin;
++                nlSinCos(&fSin, &fCos, aDirection);
++                nlVec3Set(v3Landing, v3Position.x + sBooDekeDistance * fCos, v3Position.y + sBooDekeDistance * fSin, 0.0f);
++            }
++            float fBound = bBoo || bTeleport ? 99.0f : EvPosition(pFielder, v3Landing);
++            int nAt = nCount;
++            while (nAt > 0 && afBound[nAt - 1] < fBound)
++            {
++                aaDirection[nAt] = aaDirection[nAt - 1];
++                afBound[nAt] = afBound[nAt - 1];
++                nAt--;
++            }
++            aaDirection[nAt] = aDirection;
++            afBound[nAt] = fBound;
++            nCount++;
++        }
++        for (int i = 0; i < nCount && (!pPlan->bFound || afBound[i] > pPlan->fEv); i++)
++        {
++            unsigned short aDirection = aaDirection[i];
++            nlVector3 v3Landing;
++            PilotEnd end;
++            float fLand;
++            char szLand[120];
++            szLand[0] = '\0';
++            float fLandFree;
++            float fLandKeep;
++            if (bBoo)
++            {
++                if (!GetBooDekeLanding(pFielder, aDirection, &v3Landing))
++                {
++                    continue;
++                }
++                CarrierHit land;
++                fLand = GetCarrierEarliestHit(pFielder, v3Landing, v3Zero, true, NULL, 0, &land, szLand,
++                    sizeof(szLand), fItemsFrom, 0.0f, sBooDekeTime);
++                fLandFree = fLand >= 90.0f ? 99.0f : fLand - sBooDekeTime;
++                fLandKeep = EvChance(land, sBooDekeTime);
++                end.start = GetDribbleEndStart(aDirection,
++                    pFielder->GetSpeedPowerupAdjusted(pFielder->GetTweaks()->GetRunningSpeed()), 0.0f, sBooDekeTime);
++                if (pDodged != NULL)
++                {
++                    end.start.nIgnore = 1;
++                    end.start.apIgnore[0] = pDodged;
++                    end.start.afIgnoreUntil[0] = GetOpponentFreeTime(pDodged);
++                }
++            }
++            else
++            {
++                int nSpread = (int)gDekeDirectionSpread;
++                bool bClear = true;
++                for (int nEnd = -1; nEnd <= 1 && bClear; nEnd++)
++                {
++                    nlVector3 v3End;
++                    bClear = GetCarrierTeleportLanding(pFielder, (unsigned short)(aDirection + nEnd * nSpread), &v3End)
++                        && IsCarrierTeleportLandingClear(pFielder, v3End);
++                }
++                if (!bClear)
++                {
++                    continue;
++                }
++                GetCarrierTeleportLanding(pFielder, aDirection, &v3Landing);
++                CarrierHit landHit;
++                fLand = GetCarrierEarliestHit(pFielder, v3Landing, v3Zero, true, NULL, 0, &landHit, szLand,
++                    sizeof(szLand), 0.0f, 0.0f, sTeleportActTime);
++                fLandFree = fLand >= 90.0f ? 99.0f : fLand - sTeleportActTime;
++                fLandKeep = EvChance(landHit, sTeleportActTime);
++                end.start = GetDribbleTeleportStart(aDirection);
++            }
++            float fStand = fLand < 90.0f ? fLand - fDekeTime : 99.0f;
++            end.v3Spot = v3Landing;
++            end.fArrive = fDekeTime;
++            end.aFacing = aDirection;
++            end.fHit = fStand;
++            end.fAnswers = 0.0f;
++            end.fGoalie = 99.0f;
++            end.fSpeed = end.start.fSpeed;
++            end.aMove = aDirection;
++            end.fCharge = bTeleport ? 0.0f : GetPilotChargeAfter(s.fCharge, fDekeTime);
++            end.fFree = fStand > 0.0f ? fStand : 0.0f;
++            end.fDekeBack = 99.0f;
++            end.bStart = true;
++            Value(s, aDirection, true, v3Landing, end, 0.0f, bBoo && bDodged, pPlan, fLandFree, fLandKeep, szLand, "none");
++        }
++        if (bTeleport)
++        {
++            SetPilotTeleportNow(pFielder, pPlan->bFound ? pPlan->fEv : -99.0f, s.nFrame);
++        }
++    }
++
++    static void Fill(const PilotSituation& s, const PilotDekePlan& plan, PilotOption* pOption)
++    {
++        if (!plan.bFound)
++        {
++            pOption->bPossible = false;
++            pOption->pNotPossible = "no landing fits";
++            return;
++        }
++        pOption->eState = PILOT_DEKE;
++        pOption->bDirection = plan.bDirection;
++        pOption->aDirection = plan.aDirection;
++        pOption->v3Point = plan.v3Landing;
++        float fRisk = EvRisk(s.pFielder, s.pFielder->m_DetChar.m_v3Position);
++        pOption->fEv = plan.fStart * plan.fEv - (1.0f - plan.fStart) * fRisk;
++        AddPilotEvTerm(pOption, "open", plan.fOpen);
++        AddPilotEvTerm(pOption, "lose", plan.fLose);
++        AddPilotEvTerm(pOption, "answers", plan.fAnswers);
++        AddPilotEvTerm(pOption, "next", plan.fNext);
++        if (s.pFielder->HasTeleportDeke())
++        {
++            AddPilotEvTerm(pOption, "charge", plan.fBoost);
++            AddPilotEvTerm(pOption, "start", plan.fStart);
++        }
++        AddPilotEvTerm(pOption, "keep", plan.fKeep);
++        bool bBoo = s.pFielder->GetCharacterClass() == BOO;
++        char szOn[64];
++        szOn[0] = '\0';
++        if (bBoo || s.pFielder->HasTeleportDeke())
++        {
++            snprintf(szOn, sizeof(szOn), ", then on to (%.1f, %.1f)", plan.v3End.x, plan.v3End.y);
++        }
++        char szCharge[560];
++        szCharge[0] = '\0';
++        int nCharge = 0;
++        if (s.pFielder->HasTeleportDeke())
++        {
++            nCharge = snprintf(szCharge, sizeof(szCharge), ", charge %+.3f (the ball's %.1f); its start %.2f (the first "
++                "hit on him standing %.2f s, by %s; sure from %.2f s): %+.3f there - risk %.3f; the landing kept %.2f (its "
++                "first hit %.2f s after he can act there, %s)", plan.fBoost, s.fCharge,
++                plan.fStart, plan.fStand < 9.0f ? plan.fStand : 9.0f, plan.szStand, sTeleportGate, plan.fEv, fRisk,
++                plan.fKeep, plan.fLandFree < 9.0f ? plan.fLandFree : 9.0f, plan.szLand);
++        }
++        else
++        {
++            nCharge = snprintf(szCharge, sizeof(szCharge), "; kept %.2f there (its first hit %.2f s after the deke, %s)",
++                plan.fKeep, plan.fLandFree < 9.0f ? plan.fLandFree : 9.0f, plan.szLand);
++        }
++        if (plan.fNext > 0.0005f && plan.pThen != NULL)
++        {
++            snprintf(szCharge + nCharge, sizeof(szCharge) - nCharge, ", then %s at the landing (%+.3f over running on)",
++                plan.pThen, plan.fNext);
++        }
++        SetPilotOptionWhy(pOption, "%s to (%.1f, %.1f)%s%s: position %.3f there, its first hit %.2f s %s (%s), "
++            "lose %.2f (answers %.2f)%s%s%s%s", s.pFielder->HasTeleportDeke() ? "a teleport" : "a deke",
++            plan.v3Landing.x, plan.v3Landing.y, plan.bDirection ? "" : " (the original's direction)", szOn,
++            EvPosition(s.pFielder, plan.v3End), plan.fHit < 9.0f ? plan.fHit : 9.0f,
++            "after the deke", plan.szHit, plan.fLose,
++            plan.fAnswers, plan.bDodged ? ", dodges " : "",
++            plan.bDodged ? s.threat.szWhat : "", s.bThreat && !plan.bDodged ? ", dodges nothing yet" : "", szCharge);
++    }
++};
++
++// Shell: throws a shell at the opponent whose tackle threatens him.
++class PilotShellEvaluator : public PilotEvaluator
++{
++public:
++    virtual int GetAction() const { return PILOT_ACTION_SHELL; }
++    virtual const char* GetName() const { return "Shell"; }
+ 
++    virtual bool IsPossible(const PilotSituation& s, const char** ppWhyNot)
++    {
++        if (s.nShell == POWER_UP_NONE || !s.bThreat || s.threat.pOpponent == NULL || s.threat.bShelled)
++        {
++            *ppWhyNot = s.nShell == POWER_UP_NONE ? "~no shell"
++                : !s.bThreat || s.threat.pOpponent == NULL ? "~no defender threatens him"
++                                                          : "~the threat is shelled already";
++            return false;
++        }
++        float fLead = GetCarrierShellLead(s.pFielder, s.threat.pOpponent);
++        if (s.threat.fContact > fLead || s.threat.fContact < fLead - sShellMargin)
++        {
++            *ppWhyNot = s.threat.fContact < fLead - sShellMargin ? "too late for a shell" : NULL;
++            return false;
++        }
++        return true;
++    }
++
++    virtual void Evaluate(const PilotSituation& s, PilotOption* pOption)
++    {
++        cFielder* pFielder = s.pFielder;
++        cFielder* pTarget = s.threat.pOpponent;
++        const nlVector3& v3Spot = s.pView != NULL ? s.pView->current.v3End : pFielder->m_DetChar.m_v3Position;
++        CarrierHit hit;
++        char szHit[120];
++        float fHit = GetCarrierEarliestHit(pFielder, pFielder->m_DetChar.m_v3Position, pFielder->m_DetChar.m_v3Velocity,
++            true, &pTarget, 1, &hit, szHit, sizeof(szHit));
++        PilotSituation without = s;
++        without.nShell = POWER_UP_NONE;
++        PilotThreat next;
++        next.pOpponent = hit.pOpponent;
++        next.pItem = hit.pItem;
++        next.fContact = fHit;
++        next.bUnderWay = hit.bUnderWay;
++        next.bHoming = false;
++        next.bShelled = false;
++        next.bGoalie = false;
++        next.szWhat[0] = '\0';
++        float fAnswers = EvAnswers(without, next, false);
++        PilotEnd end;
++        end.v3Spot = v3Spot;
++        end.fArrive = s.pView != NULL ? s.pView->current.fEndTime : 0.0f;
++        end.aFacing = s.pView != NULL ? s.pView->current.aHeading : pFielder->m_DetChar.m_aActualFacingDirection;
++        end.fHit = fHit;
++        end.fAnswers = fAnswers;
++        end.fGoalie = s.pView != NULL ? s.pView->current.fGoalie : 99.0f;
++        end.fSpeed = s.pView != NULL ? s.pView->current.fEndSpeed : pFielder->m_DetChar.m_fActualSpeed;
++        end.aMove = s.pView != NULL ? s.pView->current.aEndMove : pFielder->m_DetChar.m_aActualMovementDirection;
++        end.fCharge = GetPilotChargeAfter(s.fCharge, end.fArrive);
++        float fStop = fHit < end.fGoalie ? fHit : end.fGoalie;
++        end.fFree = fStop > end.fArrive ? fStop - end.fArrive : 0.0f;
++        end.fDekeBack = s.fDekeBack;
++        PilotEndParts parts;
++        pOption->eState = PILOT_NONE;
++        pOption->pTarget = pTarget;
++        pOption->fEv = EvPilotEnd(pFielder, end, &parts);
++        float fNext = parts.next.fBest - parts.next.fRun;
++        AddPilotEvTerm(pOption, "lose", parts.fLose);
++        AddPilotEvTerm(pOption, "answers", fAnswers);
++        AddPilotEvTerm(pOption, "next", fNext);
++        SetPilotOptionWhy(pOption, "at %s: position %.3f at (%.1f, %.1f), the next hit %s, lose %.2f (answers %.2f), "
++            "then %s (%+.3f over dribbling on)", s.threat.szWhat, parts.fPosition, v3Spot.x, v3Spot.y, szHit,
++            parts.fLose, fAnswers, parts.next.pThen, fNext);
++    }
++};
+ 
+ static PilotPassEvaluator sPilotPassEvaluator;
+ // The first hit on a spot, for the backslide.
+@@ -5914,6 +6763,8 @@ public:
+ static PilotDribbleEvaluator sPilotDribbleEvaluator;
+ static PilotShootEvaluator sPilotShootEvaluator;
+ static PilotChargeEvaluator sPilotChargeEvaluator;
++static PilotDekeEvaluator sPilotDekeEvaluator;
++static PilotShellEvaluator sPilotShellEvaluator;
+ 
+ PilotEvaluator* GetPilotEvaluator(int eAction)
+ {
+@@ -6345,6 +7196,26 @@ private:
+ };
+ static PilotChooser sPilotChooser[2];
+ 
++// Boo's deke direction for the original deke desire: the pilot's choice, else the original's.
++bool ChoosePilotBooDeke(cFielder* pFielder, unsigned short aOriginal, unsigned short* pDirection)
++{
++    if (pFielder->GetCharacterClass() != BOO || !IsNightmarePilot(pFielder) || g_pBall->m_pOwner != pFielder
++        || pFielder->m_pBall == NULL)
++    {
++        return false;
++    }
++    const PilotOption& option = sPilotChooser[pFielder->m_pTeam->m_nSide & 1].GetOption(PILOT_ACTION_DEKE);
++    int nAge = GetFixedUpdateTask()->GetFrame() - option.nFrame;
++    if (!option.bPossible || !option.bDirection || option.nFrame < 0 || nAge < 0 || nAge > 1)
++    {
++        return false;
++    }
++    PilotNote(pFielder, "deke toward (%.1f, %.1f) instead of the original's %.0f: %s", option.v3Point.x,
++        option.v3Point.y, GetCarrierDegrees(aOriginal), option.szWhy);
++    *pDirection = option.aDirection;
++    return true;
++}
++
+ // Steering around teammates on the Dribble's way: how far ahead to look, the
+ // margin and the largest turn.
+ static float sDribbleMateLook = 0.2f;
+@@ -6818,6 +7689,162 @@ private:
+ // The original desire the pilot hands its next action to, or -1.
+ static int snPilotDesireChange[2] = { -1, -1 };
+ 
++// Traces a teleport: when he vanishes and appears again, against the planned landing.
++struct PilotTeleportWatch
++{
++    cFielder* pFielder;
++    int nStart;
++    float fStartCharge;
++    float fLastCharge;
++    nlVector3 v3Start;
++    nlVector3 v3Planned;
++    nlVector3 v3Last;
++    int nVanish;
++    float fVanishCharge;
++    int nMove;
++    int nAppear;
++    nlVector3 v3Appear;
++};
++static PilotTeleportWatch sPilotTeleport[2];
++extern float gBaseDekeDistance;
++extern float gDekeChargeDistance;
++
++static void WatchPilotTeleport(cFielder* pFielder)
++{
++    PilotTeleportWatch& watch = sPilotTeleport[pFielder->m_pTeam->m_nSide & 1];
++    if (watch.pFielder != pFielder || pFielder->m_eActionState != ACTION_DEKE)
++    {
++        return;
++    }
++    int nFrame = GetFixedUpdateTask()->GetFrame();
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    if (watch.nVanish < 0 && !pFielder->mbTangible)
++    {
++        watch.nVanish = nFrame;
++        watch.fVanishCharge = watch.fLastCharge;
++    }
++    if (watch.nMove < 0 && nlVec3DistanceSquared2D(v3Position, watch.v3Last) > 1.0f)
++    {
++        watch.nMove = nFrame;
++    }
++    if (watch.nVanish >= 0 && watch.nAppear < 0 && pFielder->mbTangible)
++    {
++        watch.nAppear = nFrame;
++        watch.v3Appear = v3Position;
++    }
++    watch.fLastCharge = GetBallChargeValue(g_pBall, 0);
++    watch.v3Last = v3Position;
++}
++
++// The teleport's distance at a charge.
++static float GetPilotTeleportDistance(float fCharge)
++{
++    float fExtra = gDekeChargeDistance * fCharge / 4.0f;
++    return gBaseDekeDistance + (fExtra < gDekeChargeDistance ? fExtra : gDekeChargeDistance);
++}
++
++// Deke: dekes at once in the chosen direction (else the character's own), then dribbles on.
++class PilotDeke : public PilotState
++{
++public:
++    virtual const char* GetName() const { return "Deke"; }
++
++    virtual bool Enter(cFielder* pFielder, const PilotNext& next)
++    {
++        int nAction = pFielder->m_eActionState;
++        if (pFielder->m_pBall == NULL || !IsCarrierDekeReady(pFielder)
++            || (nAction != ACTION_RUNNING_WB && nAction != ACTION_SHOT_WINDUP))
++        {
++            return false;
++        }
++        if (next.bDirection)
++        {
++            if (pFielder->HasTeleportDeke())
++            {
++                nlVector3 v3Landing;
++                GetCarrierTeleportLanding(pFielder, next.aDirection, &v3Landing);
++                CarrierHit stand;
++                float fStand = GetPilotTeleportStand(pFielder, &stand);
++                char szStand[160];
++                snprintf(szStand, sizeof(szStand), "none");
++                if (stand.pOpponent != NULL)
++                {
++                    const nlVector3& v3Me = pFielder->m_DetChar.m_v3Position;
++                    const nlVector3& v3Him = stand.pOpponent->m_DetChar.m_v3Position;
++                    float fAway = GetCarrierDistance(v3Me, v3Him);
++                    s16 nFacing = stand.pOpponent->GetFacingDeltaToPosition(v3Me);
++                    float fToward = fAway > 0.01f ? (stand.pOpponent->m_DetChar.m_v3Velocity.x * (v3Me.x - v3Him.x)
++                                                        + stand.pOpponent->m_DetChar.m_v3Velocity.y * (v3Me.y - v3Him.y))
++                            / fAway
++                                                  : 0.0f;
++                    snprintf(szStand, sizeof(szStand), "%.2f s by %s %.1f away, facing %.0f off him, %.1f/s toward "
++                        "him%s", fStand, GetCarrierLabel(stand.pOpponent), fAway,
++                        GetCarrierDegrees((unsigned short)(nFacing < 0 ? -nFacing : nFacing)), fToward,
++                        stand.bUnderWay ? ", under way" : "");
++                }
++                else if (stand.pItem != NULL)
++                {
++                    snprintf(szStand, sizeof(szStand), "%.2f s by a %s", fStand, GetCarrierItemName(stand.pItem));
++                }
++                PilotNote(pFielder, "teleport deke to (%.1f, %.1f) at charge %.1f; the startup's first hit %s",
++                    v3Landing.x, v3Landing.y, GetBallChargeValue(g_pBall, 0), szStand);
++                PilotTeleportWatch& watch = sPilotTeleport[pFielder->m_pTeam->m_nSide & 1];
++                watch.pFielder = pFielder;
++                watch.nStart = GetFixedUpdateTask()->GetFrame();
++                watch.fStartCharge = GetBallChargeValue(g_pBall, 0);
++                watch.fLastCharge = watch.fStartCharge;
++                watch.v3Start = pFielder->m_DetChar.m_v3Position;
++                watch.v3Last = watch.v3Start;
++                watch.v3Planned = v3Landing;
++                watch.nVanish = -1;
++                watch.nMove = -1;
++                watch.nAppear = -1;
++            }
++            else
++            {
++                PilotNote(pFielder, "dekes toward %.0f", (float)next.aDirection * (360.0f / 65536.0f));
++            }
++            pFielder->InitActionDeke(next.aDirection);
++            return pFielder->m_eActionState == ACTION_DEKE;
++        }
++        PilotNote(pFielder, "dekes (the original's direction)");
++        snPilotDesireChange[pFielder->m_pTeam->m_nSide & 1] = FIELDER_DESIRE_DEKE;
++        return true;
++    }
++
++    virtual bool Update(cFielder* pFielder, float, PilotNext* pNext)
++    {
++        if (pFielder->m_eActionState == ACTION_DEKE)
++        {
++            return false;
++        }
++        pNext->eState = PILOT_DRIBBLE;
++        pNext->pReason = "the deke is over";
++        PilotTeleportWatch& watch = sPilotTeleport[pFielder->m_pTeam->m_nSide & 1];
++        if (watch.pFielder == pFielder)
++        {
++            static char szReason[2][400];
++            char* pReason = szReason[pFielder->m_pTeam->m_nSide & 1];
++            int nNow = GetFixedUpdateTask()->GetFrame();
++            const nlVector3& v3End = pFielder->m_DetChar.m_v3Position;
++            snprintf(pReason, 400, "the deke is over (the teleport from (%.1f, %.1f) at charge %.2f: vanished at tick %d "
++                "with charge %.2f, moved at tick %d, appeared at tick %d at (%.1f, %.1f) %.1f from the start, over at tick "
++                "%d at (%.1f, %.1f); planned (%.1f, %.1f) %.1f away, %.1f at the vanishing's charge)",
++                watch.v3Start.x, watch.v3Start.y, watch.fStartCharge,
++                watch.nVanish >= 0 ? watch.nVanish - watch.nStart : -1, watch.fVanishCharge,
++                watch.nMove >= 0 ? watch.nMove - watch.nStart : -1, watch.nAppear >= 0 ? watch.nAppear - watch.nStart : -1,
++                watch.v3Appear.x, watch.v3Appear.y,
++                watch.nAppear >= 0 ? nlSqrt(nlVec3DistanceSquared2D(watch.v3Appear, watch.v3Start), true) : -1.0f,
++                nNow - watch.nStart, v3End.x, v3End.y, watch.v3Planned.x, watch.v3Planned.y,
++                nlSqrt(nlVec3DistanceSquared2D(watch.v3Planned, watch.v3Start), true),
++                GetPilotTeleportDistance(watch.fVanishCharge));
++            pNext->pReason = pReason;
++            watch.pFielder = NULL;
++        }
++        return true;
++    }
++};
++
+ // Each side's pilot and its states.
+ struct PilotMemory
+ {
+@@ -6832,6 +7859,7 @@ static PilotDribble sPilotDribble[2];
+ static PilotCharge sPilotCharge[2];
+ static PilotShoot sPilotShoot[2];
+ static PilotPass sPilotPass[2];
++static PilotDeke sPilotDeke[2];
+ // The aim of the pilot's next shot, kept for at most 1 s.
+ static float sfPilotShotAim[2];
+ static int snPilotShotAimFielder[2] = { -1, -1 };

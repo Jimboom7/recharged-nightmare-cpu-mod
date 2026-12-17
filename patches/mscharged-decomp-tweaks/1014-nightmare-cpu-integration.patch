@@ -1,0 +1,277 @@
+Subject: Nightmare CPU: integration (recorded matches, always on, log)
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+Recorded matches and their replays: Recharged records every offline match
+as a replay (tweak patch 0071), and a recording or replay counts as a
+recorded game. The tweak is off only online and in a LAN session
+(IsNightmareCpuOn), so it also plays in a recorded match and its replay. For
+a replay to decide as its match did, each match's loading puts the tweak's
+state back as at the start (ResetNightmareMatch, ResetPilotMatch,
+ResetPilotTrickMatch, ResetPilotStatic).
+
+Always on: the official program knows no switch, so these game modules play
+the tweak wherever its gate allows (not online, not in a LAN session;
+Strikers 101 and the Striker Challenges too). MSCHARGED_TWEAK_NIGHTMARE_CPU
+is bit 31 and only marks a recording it played (GetNightmareRecordedTweaks,
+src/platform/match_replay.cpp); a replay plays the tweak only with it, so
+replays recorded without these modules keep the original AI. An online
+match's recording never has it. ApplyDifficultySettings traces why the
+tweak is off in a match (GetNightmareOffReason).
+
+Log: the tweak's traces (NightmareLogLine: CarrierLog, the slow tick, the
+CPU sides' levels) appear only at [advanced] log_level = debug, as the
+program's own debug lines ("[DEBUG] [nightmare_cpu] ..." in recharged.log);
+the program passes that level to the game modules
+(mscharged_log_level_debug, src/platform/competitive_match.cpp). The logs
+never change a decision.
+
+diff --git a/include/Game/AI/AiUtil.h b/include/Game/AI/AiUtil.h
+index 133ca5e9b583..31c720fb90d2 100644
+--- a/include/Game/AI/AiUtil.h
++++ b/include/Game/AI/AiUtil.h
+@@ -33,6 +33,13 @@ void MakePerpendicularPlane(const nlVector3& position, unsigned short normalAngl
+ // Nightmare CPU: on unless online or in a LAN session; a replay only when its
+ // recording played it.
+ bool IsNightmareCpuOn();
++// The tweaks a recording keeps, with the Nightmare bit set when it plays this match.
++unsigned int GetNightmareRecordedTweaks(unsigned int nTweaks);
++// Why it is off in this match.
++const char* GetNightmareOffReason();
++// Resets the Nightmare CPU at each match's loading, so a replay decides as
++// the match did.
++void ResetNightmareMatch();
+ class cFielder;
+ // Whether it is on and the fielder is a CPU fielder of a team without a human.
+ bool IsNightmareCpu(cFielder* pFielder);
+@@ -40,6 +47,10 @@ class cTeam;
+ class cPlayer;
+ // Whether it is on and the team has no human player.
+ bool IsNightmareTeam(cTeam* pTeam);
++// A line in the program's log.
++void NightmareLogLine(const char* format, ...);
++// Whether the detail log is written (debug builds only).
++bool IsNightmareDetailLogOn();
+ // Logs a decision, frame-stamped. Debug builds also write it with its details
+ // and the whole scene to the detail log.
+ void CarrierLog(const char* format, ...);
+diff --git a/include/Game/AI/Pilot.h b/include/Game/AI/Pilot.h
+index f20e243b780e..d9a01073cc33 100644
+--- a/include/Game/AI/Pilot.h
++++ b/include/Game/AI/Pilot.h
+@@ -8,6 +8,8 @@
+ 
+ #if defined(MSCHARGED_TWEAKS)
+ #include "Game/AI/Desire.h"
++#include <new>
++#include <string.h>
+ 
+ class cFielder;
+ class cPlayer;
+@@ -155,6 +157,25 @@ bool IsPilotLooseBall(cFielder* pFielder);
+ // Whether a teammate's script leaves the ball alone while a pilot state holds it.
+ bool IsPilotTeamLooseBall(cFielder* pFielder);
+ void RunPilotLooseBall(cFielder* pFielder);
++// Resets the pilot and the tricks at the start of a match.
++void ResetPilotMatch();
++void ResetPilotTrickMatch();
++// Resets a static to how the program started it.
++template <typename T>
++void ResetPilotStatic(T& value)
++{
++    value.~T();
++    memset((void*)&value, 0, sizeof(value));
++    ::new ((void*)&value) T;
++}
++template <typename T, int N>
++void ResetPilotStatic(T (&values)[N])
++{
++    for (int i = 0; i < N; i++)
++    {
++        ResetPilotStatic(values[i]);
++    }
++}
+ #endif // MSCHARGED_TWEAKS
+ 
+ #endif // GAME_AI_PILOT_H
+diff --git a/include/mscharged_tweaks.h b/include/mscharged_tweaks.h
+index 5f9d68c8d828..4df095402077 100644
+--- a/include/mscharged_tweaks.h
++++ b/include/mscharged_tweaks.h
+@@ -31,9 +31,14 @@ enum
+     MSCHARGED_TWEAK_MATCH_POINT = 14,
+     MSCHARGED_TWEAK_OVERRIDE_RETAIL_MENUS = 15,
+     MSCHARGED_TWEAK_STATS_FIRST = 16,
++    // Nightmare CPU: always on with these game modules; the bit marks a
++    // recording whose match it played.
++    MSCHARGED_TWEAK_NIGHTMARE_CPU = 31,
+ };
+ 
+ bool mscharged_tweak_enabled(int tweak);
++// Nightmare CPU: whether the program asked for debug-level output.
++bool mscharged_log_level_debug(void);
+ 
+ // European revision 1 data on the revision 2 code (set by the host for such a
+ // disc, whatever the enabled set): its sound bank number, presentation script
+diff --git a/src/Game/AI/AiUtil.cpp b/src/Game/AI/AiUtil.cpp
+index 383bd885a205..919d2d2c3153 100644
+--- a/src/Game/AI/AiUtil.cpp
++++ b/src/Game/AI/AiUtil.cpp
+@@ -26,6 +26,8 @@
+ #include "Game/GameInfo.h"
+ #include "Game/Goalie.h"
+ #include "Game/InputManager.h"
++#include "Game/NetworkDebug.h"
++#include "Game/NetworkSession.h"
+ #include "Game/SAnim.h"
+ #include "Game/SAnim/pnSAnimController.h"
+ #include "Game/Task/FixedUpdateTask.h"
+@@ -38,6 +40,7 @@
+ #include "NL/nlFont.h"
+ #include "NL/nlPrint.h"
+ #include "mscharged_tweaks.h"
++#include "mscharged_replay.h"
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -903,6 +906,21 @@ bool IsNightmareCpuOn()
+     return !pInfo->IsOnline() && nMode != NET_MODE_LAN && nMode != NET_MODE_ONLINE;
+ }
+ 
++unsigned int GetNightmareRecordedTweaks(unsigned int nTweaks)
++{
++    unsigned int nBit = 1u << MSCHARGED_TWEAK_NIGHTMARE_CPU;
++    return IsNightmareCpuOn() ? nTweaks | nBit : nTweaks & ~nBit;
++}
++
++const char* GetNightmareOffReason()
++{
++    if (GameInfoManager::Instance()->IsOnline())
++    {
++        return "online";
++    }
++    return mscharged_tweak_replay_playing() ? "a replay recorded without it" : "a LAN session";
++}
++
+ bool IsNightmareTeam(cTeam* pTeam)
+ {
+     return IsNightmareCpuOn() && UserControlledT(pTeam) == 0.0f;
+@@ -913,6 +931,45 @@ bool IsNightmareCpu(cFielder* pFielder)
+     return IsNightmareTeam(pFielder->m_pTeam) && pFielder->GetGlobalPad() == NULL;
+ }
+ 
++// The detail log and the traces on the console exist only in debug builds. A
++// release build traces only at log level debug.
++#if defined(MSCHARGED_NIGHTMARE_DEBUG_LOG)
++static const bool sbDebugLog = true;
++#else
++static const bool sbDebugLog = false;
++#endif
++
++bool IsNightmareDetailLogOn()
++{
++    return sbDebugLog;
++}
++
++static bool IsNightmareTraceOn()
++{
++    return sbDebugLog || mscharged_log_level_debug();
++}
++
++void NightmareLogLine(const char* format, ...)
++{
++    if (!IsNightmareTraceOn())
++    {
++        return;
++    }
++    char szLine[2200];
++    va_list args;
++    va_start(args, format);
++    vsnprintf(szLine, sizeof(szLine), format, args);
++    va_end(args);
++    if (sbDebugLog)
++    {
++        nlPrintf("%s\n", szLine);
++    }
++    else
++    {
++        fprintf(stderr, "[DEBUG] [nightmare_cpu] %s\n", szLine);
++    }
++}
++
+ // The detail log: buffered, flushed every few frames and capped in size.
+ static FILE* spDetailLog;
+ static bool sbDetailLogFailed;
+@@ -1837,6 +1894,22 @@ void ShowNightmareLevelName(TLComponentInstance* pInstance, int nLevel)
+     }
+ }
+ 
++void ResetNightmareMatch()
++{
++    for (int i = 0; i < 2; i++)
++    {
++        snPilot[i] = -1;
++        sfPilotTime[i] = 0.0f;
++        snNightmareLevel[i] = 5;
++        for (int j = 0; j < 4; j++)
++        {
++            snLoggedAction[i][j] = -1;
++        }
++    }
++    ResetPilotMatch();
++    ResetPilotTrickMatch();
++}
++
+ int GetNightmareLevel(cTeam* pTeam)
+ {
+     return pTeam != NULL ? snNightmareLevel[pTeam->m_nSide & 1] : 5;
+diff --git a/src/Game/AI/DesireRunToNet.cpp b/src/Game/AI/DesireRunToNet.cpp
+index 1710007c1fa1..b9b81549e9f0 100644
+--- a/src/Game/AI/DesireRunToNet.cpp
++++ b/src/Game/AI/DesireRunToNet.cpp
+@@ -11104,6 +11104,8 @@ void RunPilotLooseBall(cFielder* pFielder)
+         v3Touch.z, fReach, fFree < 9.0f ? fFree : 9.0f,
+         szHit[0] != '\0' ? szHit : "none", fCharge, fOneTimer, fPass, szTakeEv);
+ }
++
++
+ // Resets the pilot at the start of a match.
+ void ResetPilotMatch()
+ {
+diff --git a/src/Game/AI/DesireShoot.cpp b/src/Game/AI/DesireShoot.cpp
+index 3550748f9e30..1e46aa62a580 100644
+--- a/src/Game/AI/DesireShoot.cpp
++++ b/src/Game/AI/DesireShoot.cpp
+@@ -2556,4 +2556,21 @@ void WatchServeItUpKick(cFielder* pFielder)
+     }
+ }
+ 
++// Resets the tricks at the start of a match.
++void ResetPilotTrickMatch()
++{
++    ResetPilotStatic(sv3SelfPassShot);
++    ResetPilotStatic(sPilotTrick);
++    ResetPilotStatic(sTrickEstimates);
++    ResetPilotStatic(sPilotSelfPassEvaluator);
++    ResetPilotStatic(sServeItUpKick);
++    ResetPilotStatic(sPilotServeItUp);
++    ResetPilotStatic(sPilotServeItUpEvaluator);
++    for (int i = 0; i < 2; i++)
++    {
++        snSelfPassFlightAction[i] = 0;
++        sfServeItUpFlight[i] = 0.64f;
++    }
++}
++
+ #endif
+diff --git a/src/Game/GameInfo.cpp b/src/Game/GameInfo.cpp
+index 8e494904b42a..6bd0c9edaf74 100644
+--- a/src/Game/GameInfo.cpp
++++ b/src/Game/GameInfo.cpp
+@@ -559,6 +559,7 @@ void GameInfoManager::ApplyDifficultySettings()
+     {
+         mCurrentDifficulty[1 - GetTrainingSide()] = DifficultyMap[mscharged_tweak_training_away_skill()][1];
+     }
++    ResetNightmareMatch();
+     if (IsNightmareCpuOn())
+     {
+         for (int i = 0; i < 2; i++)

@@ -1,0 +1,1466 @@
+Subject: Nightmare CPU: Dribble
+Upstream-base: 8b9d92dd88b4c727cc6359ee4cd5ba128cced7b8
+
+The pilot's Dribble (1003): 16 directions, each run as the game would run
+it, walls and the goalie included, and judged by its pressure (1004) and
+its goal; the pilot's steering (SteerPilot), teammates kept out of the way,
+the Dribble's evaluator and state.
+
+diff --git a/include/Game/AI/Pilot.h b/include/Game/AI/Pilot.h
+index 61f8719077c9..2553a3c03b1d 100644
+--- a/include/Game/AI/Pilot.h
++++ b/include/Game/AI/Pilot.h
+@@ -101,6 +101,10 @@ void PilotSkip(cFielder* pFielder, const char* format, ...);
+ void PilotDetail(cFielder* pFielder, const char* format, ...);
+ // The chance that nothing hits him running on until fBy; szWhat: the first hit.
+ float GetPilotRunChance(cFielder* pFielder, const nlVector3& v3Velocity, float fBy, char* szWhat, int nWhatSize);
++// Steers the pilot straight toward a direction at full speed, without the
++// game's avoidance or smoothing; SteerPilotTo toward a point in the field.
++void SteerPilot(cFielder* pFielder, unsigned short aDirection, float fMinLead = 1.0f);
++void SteerPilotTo(cFielder* pFielder, const nlVector3& v3Target);
+ // The chance that nothing hits him standing on a spot until fBy.
+ float GetPilotSpotChance(cFielder* pFielder, const nlVector3& v3Spot, float fReactFrom, float fBy, char* szWhat,
+     int nWhatSize);
+diff --git a/include/Game/AI/PilotValue.h b/include/Game/AI/PilotValue.h
+index 58cb974308e6..fce16ae33ea3 100644
+--- a/include/Game/AI/PilotValue.h
++++ b/include/Game/AI/PilotValue.h
+@@ -15,6 +15,7 @@ class cPlayer;
+ class Goalie;
+ class PowerupBase;
+ class DesireReceivePass;
++struct DribbleView;
+ 
+ enum ePilotAction
+ {
+diff --git a/src/Game/AI/DesireRunToNet.cpp b/src/Game/AI/DesireRunToNet.cpp
+index 6da5e690b5b9..8138eca1fdcd 100644
+--- a/src/Game/AI/DesireRunToNet.cpp
++++ b/src/Game/AI/DesireRunToNet.cpp
+@@ -45,6 +45,12 @@
+ #include "Game/PoseAccumulator.h"
+ #include "Game/SHierarchy.h"
+ #include "NL/nlString.h"
++#include "Game/Task/FixedUpdateTask.h"
++#include <math.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <string.h>
++#endif
+ 
+ 
+ bool gDebugRunToNetSpaceSearch;
+@@ -151,6 +157,36 @@ inline void DesireRunToNet::SyncLog(
+ inline DesireRunToNet::~DesireRunToNet()
+ {
+ }
++
++#if defined(MSCHARGED_TWEAKS)
++// Nightmare CPU: the pilot's states with the ball. Every tick each possible
++// action reports its expected value (EV: the chance that this attack scores,
++// less the chance of a goal against from what follows) and the best one is done.
++
++// Dribble: the directions it judges, how far ahead, and when a way counts as
++// free (no tackle or item within the time, no wall or goalie within the room).
++static int sDribbleHeadings = 16;
++static float sDribbleHorizon = 1.2f;
++static float sDribbleFreeTime = 0.45f;
++static float sDribbleTurnRoom = 0.3f;
++// He is at the wall already when this much nearer it than at his start.
++static float sDribbleWallStart = 0.05f;
++static float sDribbleGoalieReach = 2.5f;
++// All ways are judged every few ticks (more below level 5), and at once when
++// the way it runs has lost this much EV.
++static int sDribbleRecheckTicks = 3;
++static float sDribbleRejudgeDrop = 0.02f;
++// A log line when the way turns more than this, at most this often.
++static unsigned short sDribbleNoteTurn = 0x1555; // 30 degrees
++static float sDribbleNoteInterval = 0.3f;
++// Against zigzagging: after a big turn the Dribble keeps to ways near the new
++// one for a while.
++static unsigned short sDribbleBigTurn = 0x1555; // 30 degrees
++static float sDribbleCommitTime = 0.4f;
++// The step of the other direction searches.
++static unsigned short sDribbleStep = 0x0AAB; // 15 degrees
++// A tackle touches when the two players' bodies touch.
++static float sDangerContactMargin = 0.0f;
+ // A safety buffer on every slide and hit contact.
+ static float sDangerSafetyBuffer = 0.0f;
+ // A slide takes the ball this far in front of the carrier; the look-ahead and
+@@ -565,6 +601,25 @@ static bool IsCarrierLandingItemClear(cFielder* pFielder, const nlVector3& v3Lan
+     return true;
+ }
+ 
++// A Dribble way: where the carrier is at each tick from now, as the game
++// would move him.
++enum
++{
++    DRIBBLE_PATH_POINTS = 101,
++};
++struct DribblePath
++{
++    int nPoints;
++    float afX[DRIBBLE_PATH_POINTS];
++    float afY[DRIBBLE_PATH_POINTS];
++    // His motion at the end.
++    nlVector3 v3EndVelocity;
++    // The point where he runs into the wall (-1: none).
++    int nWall;
++    // The fastest he moves on it.
++    float fMaxSpeed;
++};
++
+ // Where the spot is after some ticks: on the path, else moving straight.
+ static void GetCarrierSpotAt(const nlVector3& v3Spot, const nlVector3& v3Velocity, const DribblePath* pPath, int nTick,
+     float fTime, float* pX, float* pY)
+@@ -1604,6 +1659,142 @@ static float GetCarrierDegrees(unsigned short aAngle)
+ static float GetCarrierGoalDistance(cFielder* pFielder);
+ static float GetCarrierGoalieDistance(cFielder* pFielder);
+ 
++// Appends to a log text.
++static void AppendDribbleText(char* szText, int nSize, int* pLength, const char* format, ...)
++{
++    if (*pLength >= nSize - 1)
++    {
++        return;
++    }
++    va_list args;
++    va_start(args, format);
++    *pLength += vsnprintf(szText + *pLength, nSize - *pLength, format, args);
++    va_end(args);
++    if (*pLength > nSize - 1)
++    {
++        *pLength = nSize - 1;
++    }
++}
++
++// Where the Dribble runs to: straight toward the opponents' goal line.
++struct DribbleGoal
++{
++    unsigned short aDirection;
++};
++
++static void GetDribbleGoal(cFielder* pFielder, DribbleGoal* pGoal)
++{
++    pGoal->aDirection = GetCarrierGoalLine(pFielder);
++}
++
++// The goal's direction from a spot.
++static unsigned short GetDribbleGoalDirection(const DribbleGoal& goal, const nlVector3&)
++{
++    return goal.aDirection;
++}
++
++// How much nearer the goal a point is than v3From.
++static float GetDribbleProgress(const DribbleGoal& goal, const nlVector3& v3From, float fX, float fY)
++{
++    float fCos;
++    float fSin;
++    nlSinCos(&fSin, &fCos, goal.aDirection);
++    return (fX - v3From.x) * fCos + (fY - v3From.y) * fSin;
++}
++
++// The room from a point to the stadium's wall (negative beyond it).
++static float GetPilotWallRoom(float fX, float fY)
++{
++    float fGoalX = fabsf(cField::GetGoalLineX(1U));
++    float fSideY = fabsf(cField::GetSidelineY(1U));
++    float fRadius = cField::GetCornerRadius();
++    float fAbsX = fabsf(fX);
++    float fAbsY = fabsf(fY);
++    float fCornerX = fAbsX - (fGoalX - fRadius);
++    float fCornerY = fAbsY - (fSideY - fRadius);
++    if (fCornerX > 0.0f && fCornerY > 0.0f)
++    {
++        return fRadius - nlSqrt(fCornerX * fCornerX + fCornerY * fCornerY, true);
++    }
++    float fToEnd = fGoalX - fAbsX;
++    float fToSide = fSideY - fAbsY;
++    return fToEnd < fToSide ? fToEnd : fToSide;
++}
++
++// The direction from the stadium's wall into the field.
++static void GetPilotWallNormal(float fX, float fY, float* pNX, float* pNY)
++{
++    float fGoalX = fabsf(cField::GetGoalLineX(1U));
++    float fSideY = fabsf(cField::GetSidelineY(1U));
++    float fRadius = cField::GetCornerRadius();
++    float fCenterX = (fX < 0.0f ? -1.0f : 1.0f) * (fGoalX - fRadius);
++    float fCenterY = (fY < 0.0f ? -1.0f : 1.0f) * (fSideY - fRadius);
++    if (fabsf(fX) > fGoalX - fRadius && fabsf(fY) > fSideY - fRadius)
++    {
++        float fDX = fCenterX - fX;
++        float fDY = fCenterY - fY;
++        float fLength = nlSqrt(fDX * fDX + fDY * fDY, true);
++        *pNX = fLength > 0.001f ? fDX / fLength : 0.0f;
++        *pNY = fLength > 0.001f ? fDY / fLength : 0.0f;
++        return;
++    }
++    bool bEnd = fGoalX - fabsf(fX) < fSideY - fabsf(fY);
++    *pNX = bEnd ? (fX < 0.0f ? 1.0f : -1.0f) : 0.0f;
++    *pNY = bEnd ? 0.0f : (fY < 0.0f ? 1.0f : -1.0f);
++}
++
++// At the wall a Dribble way runs along it, unless it heads nearly straight into it.
++static float sDribbleWallTouch = 0.15f;
++// The angle into the wall from which he runs straight into it.
++static float sDribbleWallStraight = 60.0f;
++
++static bool GetPilotWallAlong(float fX, float fY, float fMinRoom, unsigned short aHeading, unsigned short* pAlong,
++    float* pInto)
++{
++    if (GetPilotWallRoom(fX, fY) > fMinRoom + sDribbleWallTouch)
++    {
++        return false;
++    }
++    float fNX;
++    float fNY;
++    GetPilotWallNormal(fX, fY, &fNX, &fNY);
++    float fCos;
++    float fSin;
++    nlSinCos(&fSin, &fCos, aHeading);
++    float fInto = -(fCos * fNX + fSin * fNY);
++    float fDegrees = asinf(fInto < 1.0f ? fInto : 1.0f) * (180.0f / 3.14159265f);
++    if (fInto <= 0.0f || fDegrees >= sDribbleWallStraight)
++    {
++        return false;
++    }
++    *pAlong = nlATan2Angle(fSin + fInto * fNY, fCos + fInto * fNX);
++    if (pInto != NULL)
++    {
++        *pInto = fDegrees;
++    }
++    return true;
++}
++
++// His run toward a heading as the game moves him, a point per tick: turning,
++// accelerating, the hard stop and the walls. It may start after a deke, a
++// teleport or at any other end.
++struct DribbleTeleport
++{
++    // His motion and speed when he can act.
++    unsigned short aMove;
++    float fSpeed;
++    // When the opponents start reacting and from when hits count; whether a
++    // tackle under way now is over by then.
++    float fReactFrom;
++    float fCountFrom;
++    bool bUnderWayOver;
++    // Opponents left out until a time, then counted by their tackle from
++    // where they are.
++    int nIgnore = 0;
++    cFielder* apIgnore[4];
++    float afIgnoreUntil[4];
++};
++
+ // Dribbling on from an end, judged once and kept: where the way ends, when,
+ // its heading and its first hit (99: none).
+ struct PilotEndRun
+@@ -1617,9 +1808,239 @@ struct PilotEndRun
+     cFielder* pHit;
+     const PowerupBase* pItem;
+ };
++
++// The start of dribbling on from an end.
++static DribbleTeleport GetDribbleEndStart(unsigned short aMove, float fSpeed, float fReactFrom, float fCountFrom)
++{
++    DribbleTeleport start;
++    start.aMove = aMove;
++    start.fSpeed = fSpeed;
++    start.fReactFrom = fReactFrom;
++    start.fCountFrom = fCountFrom;
++    start.bUnderWayOver = false;
++    start.nIgnore = 0;
++    return start;
++}
++
++// The start of a run after a teleport.
++static DribbleTeleport GetDribbleTeleportStart(unsigned short aMove)
++{
++    DribbleTeleport start;
++    start.aMove = aMove;
++    start.fSpeed = sTeleportRunOnSpeed;
++    start.fReactFrom = 0.0f;
++    start.fCountFrom = sTeleportAppearTime;
++    start.bUnderWayOver = true;
++    start.nIgnore = 0;
++    return start;
++}
++extern float gHardStopAnimPlaybackSpeed;
++extern float gHardStopTerrainSpeedBoost;
++static unsigned short sHardStopTurn = 0x639C; // about 140 degrees, as the game's
++static float sHardStopSpeedShare = 0.6f;
++static float sDribbleWallSlide = 0.5f;
+ // The least room he needs, rounded.
+ static float sDribbleRoomSlack = 0.02f;
+ 
++// The times of the game's hard stop and its turn.
++static void GetDribbleHardStop(cFielder* pFielder, float* pStop, float* pTurn)
++{
++    float fPlayback = gHardStopAnimPlaybackSpeed
++        + InterpolateRangeClamped(0.0f, gHardStopTerrainSpeedBoost, 0.33f, 0.75f, g_pGame->mpTerrain->GetSpeedFactor());
++    fPlayback = fPlayback > 0.01f ? fPlayback : 1.0f;
++    cSAnim* pStopAnim = pFielder->m_pAnimInventory->GetAnim(24);
++    cSAnim* pTurnAnim = pFielder->m_pAnimInventory->GetAnim(25);
++    *pStop = pStopAnim != NULL ? pStopAnim->GetDuration() / fPlayback : 0.0f;
++    *pTurn = pTurnAnim != NULL ? pTurnAnim->GetDuration() / fPlayback : 0.0f;
++}
++
++static void BuildDribblePath(cFielder* pFielder, unsigned short aHeading, DribblePath* pPath,
++    const nlVector3* pLanding = NULL, float fDekeTime = 0.0f, const DribbleTeleport* pTeleport = NULL)
++{
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    PlayerTweaks* pTweaks = pFielder->GetTweaks();
++    bool bRunning = pFielder->m_DetChar.m_eMovementState == MOVEMENT_RUNNING;
++    bool bMove = bRunning && pTeleport == NULL;
++    float fSeek = bMove ? pFielder->m_DetChar.m_fDirectionSeekSpeed : GetRunWBTurnSpeed(pTweaks);
++    float fFalloff = bMove ? pFielder->m_DetChar.m_fDirectionSeekFalloff : GetRunWBTurnFalloff(pTweaks);
++    float fAccel = bMove ? pFielder->m_DetChar.m_fAccel : GetRunWBAccel(pTweaks);
++    float fDecel = bMove ? pFielder->m_DetChar.m_fDecel : GetRunWBDecel(pTweaks);
++    float fRun = pTeleport != NULL ? pFielder->GetSpeedPowerupAdjusted(pTweaks->GetRunningSpeed())
++                                   : pFielder->GetRunningSpeed();
++    float fSpeed = pFielder->m_DetChar.m_fActualSpeed;
++    unsigned short aMove = pFielder->m_DetChar.m_aActualMovementDirection;
++    float fX = pFielder->m_DetChar.m_v3Position.x;
++    float fY = pFielder->m_DetChar.m_v3Position.y;
++    int nPoints = (int)(sDribbleHorizon / fTick + 0.5f) + 1;
++    pPath->nPoints = nPoints < DRIBBLE_PATH_POINTS ? nPoints : DRIBBLE_PATH_POINTS;
++    pPath->nWall = -1;
++    float fStopTime = 0.0f;
++    float fTurnTime = 0.0f;
++    unsigned short aFrom = pTeleport != NULL ? pTeleport->aMove : pFielder->m_DetChar.m_aActualFacingDirection;
++    int nTurn = (s16)(unsigned short)(aHeading - aFrom);
++    nTurn = nTurn < 0 ? -nTurn : nTurn;
++    float fFromX = fX;
++    float fFromY = fY;
++    int nDeke = 0;
++    if (pLanding != NULL)
++    {
++        nDeke = (int)(fDekeTime / fTick + 0.5f);
++        nDeke = nDeke > 1 ? nDeke : 1;
++        fX = pLanding->x;
++        fY = pLanding->y;
++        fSpeed = pTeleport != NULL ? pTeleport->fSpeed : fRun;
++        aMove = pTeleport != NULL ? pTeleport->aMove : aHeading;
++    }
++    if ((pTeleport != NULL || (pLanding == NULL && bRunning)) && nTurn >= (int)sHardStopTurn
++        && fSpeed > sHardStopSpeedShare * pTweaks->GetRunningSpeed())
++    {
++        float fPlayback = gHardStopAnimPlaybackSpeed
++            + InterpolateRangeClamped(0.0f, gHardStopTerrainSpeedBoost, 0.33f, 0.75f,
++                g_pGame->mpTerrain->GetSpeedFactor());
++        fPlayback = fPlayback > 0.01f ? fPlayback : 1.0f;
++        cSAnim* pStop = pFielder->m_pAnimInventory->GetAnim(24);
++        cSAnim* pTurn = pFielder->m_pAnimInventory->GetAnim(25);
++        fStopTime = pStop != NULL ? pStop->GetDuration() / fPlayback : 0.0f;
++        fTurnTime = pTurn != NULL ? pTurn->GetDuration() / fPlayback : 0.0f;
++    }
++    float fStopSpeed = fSpeed;
++    bool bStopped = fStopTime <= 0.0f;
++    float fWidth = GetCarrierWidth(pFielder);
++    float fStartRoom = GetPilotWallRoom(fX, fY) - sDribbleWallStart;
++    float fMinRoom = fWidth < fStartRoom ? fWidth : fStartRoom;
++    float fLeastRoom = fStartRoom + sDribbleWallStart - sDribbleRoomSlack;
++    pPath->fMaxSpeed = fSpeed;
++    float fCos = 1.0f;
++    float fSin = 0.0f;
++    nlSinCos(&fSin, &fCos, aMove);
++    bool bAlong = false;
++    for (int n = 0; n < pPath->nPoints; n++)
++    {
++        if (n < nDeke)
++        {
++            float fShare = pTeleport != NULL ? 1.0f : (float)n / (float)nDeke;
++            pPath->afX[n] = fFromX + fShare * (fX - fFromX);
++            pPath->afY[n] = fFromY + fShare * (fY - fFromY);
++            continue;
++        }
++        pPath->afX[n] = fX;
++        pPath->afY[n] = fY;
++        float fTime = (float)(n + 1 - nDeke) * fTick;
++        if (fTime <= fStopTime)
++        {
++            float fShare = 1.0f - fTime / fStopTime;
++            fSpeed = fStopSpeed * (fShare > 0.0f ? fShare : 0.0f);
++        }
++        else if (fTime <= fStopTime + fTurnTime)
++        {
++            fSpeed = 0.0f;
++        }
++        else
++        {
++            if (!bStopped)
++            {
++                bStopped = true;
++                aMove = aHeading;
++                fSpeed = fRun;
++                nlSinCos(&fSin, &fCos, aMove);
++            }
++            unsigned short aSteer = aHeading;
++            bAlong = fLeastRoom <= fMinRoom + sDribbleWallTouch
++                && GetPilotWallAlong(fX, fY, fMinRoom, aHeading, &aSteer, NULL);
++            unsigned short aNext = SeekDirection(aMove, aSteer, fSeek, fFalloff, fTick);
++            if (aNext != aMove)
++            {
++                nlSinCos(&fSin, &fCos, aNext);
++            }
++            aMove = aNext;
++            fSpeed = SeekSpeed(fSpeed, fRun, fAccel, fDecel, fTick);
++        }
++        pPath->fMaxSpeed = fSpeed > pPath->fMaxSpeed ? fSpeed : pPath->fMaxSpeed;
++        float fStep = fTick * fSpeed;
++        float fNextX = fX + fStep * fCos;
++        float fNextY = fY + fStep * fSin;
++        fLeastRoom -= fStep;
++        float fRoom = fMinRoom;
++        if (fLeastRoom <= fMinRoom + sDribbleWallTouch)
++        {
++            fRoom = GetPilotWallRoom(fNextX, fNextY);
++            fLeastRoom = fRoom - sDribbleRoomSlack;
++        }
++        if (fRoom < fMinRoom)
++        {
++            float fNormalX;
++            float fNormalY;
++            GetPilotWallNormal(fNextX, fNextY, &fNormalX, &fNormalY);
++            fNextX += (fMinRoom - fRoom) * fNormalX;
++            fNextY += (fMinRoom - fRoom) * fNormalY;
++            float fMovedX = fNextX - fX;
++            float fMovedY = fNextY - fY;
++            if (pPath->nWall < 0 && !bAlong && fStep > 0.001f
++                && fMovedX * fMovedX + fMovedY * fMovedY < sDribbleWallSlide * sDribbleWallSlide * fStep * fStep)
++            {
++                pPath->nWall = n + 1 < pPath->nPoints ? n + 1 : pPath->nPoints - 1;
++            }
++        }
++        fX = fNextX;
++        fY = fNextY;
++    }
++    nlVec3Set(pPath->v3EndVelocity, fSpeed * fCos, fSpeed * fSin, 0.0f);
++}
++
++// What a Dribble way runs into: the first tackle or item, the wall and the
++// goalie, where it ends and whether it is free.
++struct DribbleWay
++{
++    unsigned short aHeading;
++    float fHit;
++    cFielder* pHit;
++    bool bUnderWay;
++    float fTackle;
++    cFielder* pTackle;
++    bool bTackleUnderWay;
++    float fItem;
++    const PowerupBase* pItem;
++    float fWall;
++    float fGoalie;
++    nlVector3 v3End;
++    // When he gets there.
++    float fEndTime;
++    float fProgress;
++    bool bFree;
++    // The position at its end, the share that loses the ball, the answers, the EV.
++    float fPosition;
++    float fLose;
++    float fAnswers;
++    // The open way at its end.
++    float fOpen;
++    float fEv;
++    // His speed, motion and lag at its end; what the best next action adds and which.
++    float fEndSpeed;
++    unsigned short aEndMove;
++    float fLag;
++    float fNext;
++    const char* pThen;
++};
++
++static float GetDribbleThreat(const DribbleWay& way)
++{
++    return way.fHit < way.fItem ? way.fHit : way.fItem;
++}
++
++// The first tackle or item on a way.
++static float GetDribbleTackleThreat(const DribbleWay& way)
++{
++    return way.fTackle < way.fItem ? way.fTackle : way.fItem;
++}
++
++static float GetDribbleBlock(const DribbleWay& way)
++{
++    return way.fWall < way.fGoalie ? way.fWall : way.fGoalie;
++}
++
++// The paths judged since the count was reset.
++static int snDribblePaths;
++
+ // The first hit on a path if an opponent started a tackle now or after
+ // running on a little (99: it does not reach the path).
+ static float sTackleApproachStep = 0.1f;
+@@ -1704,9 +2125,493 @@ static float GetOpponentTackleNow(float fSpotWidth, cFielder* pOpponent, const D
+     return fBest;
+ }
+ 
++static void JudgeDribbleWay(cFielder* pFielder, const DribbleGoal& goal, unsigned short aHeading, DribbleWay* pWay,
++    const nlVector3* pLanding = NULL, float fDekeTime = 0.0f, cFielder* pIgnore = NULL,
++    const DribbleTeleport* pTeleport = NULL)
++{
++    static DribblePath sPath;
++    BuildDribblePath(pFielder, aHeading, &sPath, pLanding, fDekeTime, pTeleport);
++    const nlVector3& v3Spot = pTeleport != NULL ? *pLanding : pFielder->m_DetChar.m_v3Position;
++    float fReactFrom = pTeleport != NULL ? pTeleport->fReactFrom : sReactCarrier;
++    float fCountFrom = pTeleport != NULL ? pTeleport->fCountFrom : 0.0f;
++    snDribblePaths++;
++    float fTick = FixedUpdateTask::GetPhysicsUpdateTick();
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    float fWidth = GetCarrierWidth(pFielder);
++    pWay->aHeading = aHeading;
++    pWay->fHit = 99.0f;
++    pWay->pHit = NULL;
++    pWay->bUnderWay = false;
++    pWay->fTackle = 99.0f;
++    pWay->pTackle = NULL;
++    pWay->bTackleUnderWay = false;
++    pWay->fPosition = 0.0f;
++    pWay->fLose = 0.0f;
++    pWay->fAnswers = 0.0f;
++    pWay->fEv = -99.0f;
++    cTeam* pOtherTeam = pFielder->m_pTeam->GetOtherTeam();
++    for (int i = 0; i < 4; i++)
++    {
++        cFielder* pOpponent = pOtherTeam->GetFielder(i);
++        if (pOpponent == NULL || !pOpponent->mbTangible || pOpponent == pIgnore)
++        {
++            continue;
++        }
++        float fIgnore = -1.0f;
++        for (int k = 0; pTeleport != NULL && k < pTeleport->nIgnore; k++)
++        {
++            fIgnore = pTeleport->apIgnore[k] == pOpponent ? pTeleport->afIgnoreUntil[k] : fIgnore;
++        }
++        if (fIgnore >= 90.0f)
++        {
++            continue;
++        }
++        bool bUnderWay = false;
++        float fTime = fIgnore >= 0.0f
++            ? GetOpponentTackleNow(fWidth, pOpponent, sPath, fIgnore > fCountFrom ? fIgnore : fCountFrom)
++            : GetOpponentHitTime(fWidth, pOpponent, v3Spot, sPath.v3EndVelocity, OPPONENT_REACH_FIELDER, &bUnderWay,
++                fReactFrom, &sPath);
++        if (fIgnore >= 0.0f)
++        {
++            bUnderWay = false;
++        }
++        if (pTeleport != NULL)
++        {
++            bUnderWay = bUnderWay && !pTeleport->bUnderWayOver;
++            fTime = fTime > fCountFrom ? fTime : fCountFrom;
++        }
++        if (fTime < pWay->fHit)
++        {
++            pWay->fHit = fTime;
++            pWay->pHit = pOpponent;
++            pWay->bUnderWay = bUnderWay;
++        }
++        float fTackle = bUnderWay || pTeleport != NULL ? fTime : GetOpponentTackleNow(fWidth, pOpponent, sPath);
++        if (fTackle < pWay->fTackle)
++        {
++            pWay->fTackle = fTackle;
++            pWay->pTackle = pOpponent;
++            pWay->bTackleUnderWay = bUnderWay;
++        }
++    }
++    pWay->fItem = 99.0f;
++    pWay->pItem = NULL;
++    for (int i = 0; i < 25; i++)
++    {
++        CarrierItem item;
++        if (!GetCarrierItem(pFielder, i, &item))
++        {
++            continue;
++        }
++        float fTime = GetSpotItemContact(pFielder, item, v3Spot, sPath.v3EndVelocity, fCountFrom, &sPath);
++        if (fTime < pWay->fItem)
++        {
++            pWay->fItem = fTime;
++            pWay->pItem = item.pItem;
++        }
++    }
++    Goalie* pGoalie = pOtherTeam->GetGoalie();
++    float fGoalieReach = sDribbleGoalieReach + fWidth;
++    pWay->fWall = sPath.nWall >= 0 ? (float)sPath.nWall * fTick : 99.0f;
++    pWay->fGoalie = 99.0f;
++    for (int n = 0; pGoalie != NULL && n < sPath.nPoints && pWay->fGoalie >= 99.0f; n++)
++    {
++        float fX = sPath.afX[n];
++        float fY = sPath.afY[n];
++        float fDX = fX - pGoalie->m_DetChar.m_v3Position.x;
++        float fDY = fY - pGoalie->m_DetChar.m_v3Position.y;
++        float fApartSq = fDX * fDX + fDY * fDY;
++        if (fApartSq < fGoalieReach * fGoalieReach)
++        {
++            pWay->fGoalie = (float)n * fTick;
++        }
++        else if (fApartSq > (fGoalieReach + sHitBoundSlack) * (fGoalieReach + sHitBoundSlack))
++        {
++            n += GetPilotGapTicks(sqrtf(fApartSq) - fGoalieReach - sHitBoundSlack, fTick * sPath.fMaxSpeed) - 1;
++        }
++    }
++    if (sPath.nWall >= 0 && pWay->fWall < sDribbleHorizon && pWay->fWall < GetDribbleThreat(*pWay))
++    {
++        nlVector3 v3Wall;
++        nlVec3Set(v3Wall, sPath.afX[sPath.nWall], sPath.afY[sPath.nWall], 0.0f);
++        CarrierHit stand;
++        cFielder* const* apStandIgnore = pIgnore != NULL ? &pIgnore
++            : pTeleport != NULL && pTeleport->nIgnore > 0 ? pTeleport->apIgnore : NULL;
++        int nStandIgnore = pIgnore != NULL ? 1 : pTeleport != NULL ? pTeleport->nIgnore : 0;
++        float fStand = GetCarrierEarliestHit(pFielder, v3Wall, v3Zero, true, apStandIgnore, nStandIgnore, &stand, NULL,
++            0);
++        fStand = fStand > pWay->fWall ? fStand : pWay->fWall;
++        if (stand.pOpponent != NULL && fStand < pWay->fTackle)
++        {
++            pWay->fTackle = fStand;
++            pWay->pTackle = stand.pOpponent;
++            pWay->bTackleUnderWay = false;
++            pWay->fHit = fStand < pWay->fHit ? fStand : pWay->fHit;
++            pWay->pHit = fStand <= pWay->fHit ? stand.pOpponent : pWay->pHit;
++        }
++        else if (stand.pItem != NULL && fStand < pWay->fItem)
++        {
++            pWay->fItem = fStand;
++            pWay->pItem = stand.pItem;
++        }
++    }
++    float fThreat = GetDribbleThreat(*pWay);
++    float fBlock = GetDribbleBlock(*pWay);
++    float fEnd = fThreat < fBlock ? fThreat : fBlock;
++    fEnd = fEnd < sDribbleHorizon ? fEnd : sDribbleHorizon;
++    int nEnd = (int)(fEnd / fTick + 0.5f);
++    nEnd = nEnd < sPath.nPoints ? nEnd : sPath.nPoints - 1;
++    nlVec3Set(pWay->v3End, sPath.afX[nEnd], sPath.afY[nEnd], 0.0f);
++    pWay->fEndTime = (float)nEnd * fTick;
++    pWay->fProgress = GetDribbleProgress(goal, v3Position, sPath.afX[nEnd], sPath.afY[nEnd]);
++    pWay->bFree = GetDribbleTackleThreat(*pWay) >= sDribbleFreeTime && fBlock >= sDribbleTurnRoom;
++    pWay->fEndSpeed = pFielder->m_DetChar.m_fActualSpeed;
++    pWay->aEndMove = pFielder->m_DetChar.m_aActualMovementDirection;
++    if (nEnd > 0)
++    {
++        float fStepX = sPath.afX[nEnd] - sPath.afX[nEnd - 1];
++        float fStepY = sPath.afY[nEnd] - sPath.afY[nEnd - 1];
++        float fStep = nlSqrt(fStepX * fStepX + fStepY * fStepY, true);
++        pWay->fEndSpeed = fStep / fTick;
++        pWay->aEndMove = fStep > 0.0001f ? nlATan2Angle(fStepY, fStepX) : aHeading;
++    }
++}
++
++// Each side's Dribble judgement: its ways, the one chosen, whether he is
++// cornered or blocked, and when it judged all ways.
++enum
++{
++    DRIBBLE_WAYS = 20,
++};
++struct DribbleView
++{
++    DribbleGoal goal;
++    DribbleWay aWays[DRIBBLE_WAYS];
++    int nWays;
++    int nChosen;
++    bool bJudged;
++    bool bFirst;
++    bool bCornered;
++    bool bBlocked;
++    unsigned short aHeading;
++    DribbleWay current;
++    // The EV of the way it runs when it was chosen.
++    float fChosenEv;
++    int nFrame;
++    const char* pWhy;
++    int nPaths;
++    int nItems;
++    bool abAttack[4];
++    bool bNoted;
++    unsigned short aNoted;
++    bool bNotedCornered;
++    int nNoteFrame;
++    // The last big turn.
++    int nTurnFrame;
++    // Whether the detail table is already in this decision's detail.
++    bool bDetailed;
++};
++static DribbleView sDribbleView[2];
++
++static DribbleView& GetDribbleView(cFielder* pFielder)
++{
++    return sDribbleView[pFielder->m_pTeam->m_nSide & 1];
++}
++
++static void ResetDribbleView(cFielder* pFielder)
++{
++    DribbleView& view = GetDribbleView(pFielder);
++    view.nFrame = -1;
++    view.nWays = 0;
++    view.nChosen = 0;
++    view.bJudged = false;
++    view.bFirst = false;
++    view.bCornered = false;
++    view.bBlocked = false;
++    view.bNoted = false;
++    view.nTurnFrame = -1000;
++}
++
++// Adds a way unless judged already; its index, or -1 when full.
++static int AddDribbleWay(cFielder* pFielder, DribbleView* pView, unsigned short aHeading)
++{
++    for (int i = 0; i < pView->nWays; i++)
++    {
++        if (pView->aWays[i].aHeading == aHeading)
++        {
++            return i;
++        }
++    }
++    if (pView->nWays >= DRIBBLE_WAYS)
++    {
++        return -1;
++    }
++    JudgeDribbleWay(pFielder, pView->goal, aHeading, &pView->aWays[pView->nWays]);
++    return pView->nWays++;
++}
++
++// Judges all ways: the one it runs, then a circle around the goal's direction.
++static void JudgeDribbleWays(cFielder* pFielder, DribbleView* pView, unsigned short aRun)
++{
++    unsigned short aGoal = GetDribbleGoalDirection(pView->goal, pFielder->m_DetChar.m_v3Position);
++    int nStep = 0x10000 / sDribbleHeadings;
++    pView->nWays = 0;
++    AddDribbleWay(pFielder, pView, aRun);
++    for (int n = 0; n < sDribbleHeadings; n++)
++    {
++        AddDribbleWay(pFielder, pView, (unsigned short)(aGoal + n * nStep));
++    }
++}
++
++static void FormatDribbleTime(float fTime, char* szText, int nSize)
++{
++    if (fTime >= 99.0f)
++    {
++        snprintf(szText, nSize, "-");
++    }
++    else
++    {
++        snprintf(szText, nSize, "%.2f", fTime);
++    }
++}
++
++// Describes a way for the logs.
++static void DescribeDribbleWay(const DribbleWay& way, const DribbleGoal& goal, char* szText, int nSize)
++{
++    int nLength = 0;
++    szText[0] = '\0';
++    AppendDribbleText(szText, nSize, &nLength, "heading %.0f: EV %+.3f (position %.3f there, lose %.2f: answers "
++        "%.2f), %.1f toward the goal line", GetCarrierDegrees(way.aHeading), way.fEv, way.fPosition, way.fLose,
++        way.fAnswers, way.fProgress);
++    if (way.fLag > 0.005f)
++    {
++        AppendDribbleText(szText, nSize, &nLength, ", at %.1f/s there (lag %.2f s)", way.fEndSpeed, way.fLag);
++    }
++    if (way.fNext > 0.0005f && way.pThen != NULL)
++    {
++        AppendDribbleText(szText, nSize, &nLength, ", then %s (%+.3f over dribbling on)", way.pThen, way.fNext);
++    }
++    if (way.pHit != NULL && way.fHit < 99.0f)
++    {
++        AppendDribbleText(szText, nSize, &nLength, ", the first hit %.2f s (%s %s)", way.fHit, GetCarrierLabel(way.pHit),
++            !way.bUnderWay                 ? "could come and tackle"
++                : way.pHit->IsSlideAttacking() ? "slides at it"
++                                               : "hits at it");
++    }
++    else
++    {
++        AppendDribbleText(szText, nSize, &nLength, ", no hit within %.1f s", sDribbleHorizon);
++    }
++    if (way.pItem != NULL && way.fItem < 99.0f)
++    {
++        AppendDribbleText(szText, nSize, &nLength, ", a %s in %.2f s", GetCarrierItemName(way.pItem), way.fItem);
++    }
++    if (way.fWall < 99.0f)
++    {
++        AppendDribbleText(szText, nSize, &nLength, ", the wall in %.2f s", way.fWall);
++    }
++    if (way.fGoalie < 99.0f)
++    {
++        AppendDribbleText(szText, nSize, &nLength, ", the goalie in %.2f s", way.fGoalie);
++    }
++}
++
+ static void DescribePilotTrickPull(cFielder* pFielder, const nlVector3& v3Spot, float fArrive, unsigned short aFacing,
+     char* szText, int nSize);
+ 
++// Writes every way of the last judgement to the detail log.
++static void DetailDribbleView(cFielder* pFielder)
++{
++    DribbleView& view = GetDribbleView(pFielder);
++    if (!IsNightmareDetailLogOn() || view.nFrame < 0 || view.bDetailed)
++    {
++        return;
++    }
++    view.bDetailed = true;
++    static char szText[4000];
++    int nLength = 0;
++    szText[0] = '\0';
++    AppendDribbleText(szText, sizeof(szText), &nLength, "dribble ways (judged %d ticks ago: %s; %d paths; toward ",
++        GetFixedUpdateTask()->GetFrame() - view.nFrame, view.pWhy, view.nPaths);
++    AppendDribbleText(szText, sizeof(szText), &nLength, "the goal line");
++    AppendDribbleText(szText, sizeof(szText), &nLength,
++        "; %s; heading: hit, the first tackle (under way or could), item, wall, goalie, progress, EV (position, "
++        "lose, answers; lag, the next action over dribbling on)):",
++        view.bCornered ? "cornered" : view.bBlocked ? "blocked" : "free");
++    for (int i = 0; i < view.nWays; i++)
++    {
++        const DribbleWay& way = view.aWays[i];
++        char szHit[16];
++        char szTackle[16];
++        char szItem[16];
++        char szWall[16];
++        char szGoalie[16];
++        FormatDribbleTime(way.fHit, szHit, sizeof(szHit));
++        FormatDribbleTime(way.fTackle, szTackle, sizeof(szTackle));
++        FormatDribbleTime(way.fItem, szItem, sizeof(szItem));
++        FormatDribbleTime(way.fWall, szWall, sizeof(szWall));
++        FormatDribbleTime(way.fGoalie, szGoalie, sizeof(szGoalie));
++        AppendDribbleText(szText, sizeof(szText), &nLength,
++            " %.0f%s: %s%s%s%s, %s%s, %s, %s, %s, %.1f, %+.3f (%.3f, %.2f, %.2f; %.2f, %s %+.3f)%s;",
++            GetCarrierDegrees(way.aHeading), i == view.nChosen ? " (chosen)" : "", szHit,
++            way.pHit != NULL && way.fHit < 99.0f ? " " : "", way.pHit != NULL && way.fHit < 99.0f ? GetCarrierLabel(way.pHit) : "",
++            way.bUnderWay ? " under way" : "", szTackle, way.fTackle < 99.0f && !way.bTackleUnderWay ? " (could)" : "",
++            szItem, szWall, szGoalie, way.fProgress, way.fEv, way.fPosition, way.fLose,
++            way.fAnswers, way.fLag, way.pThen != NULL ? way.pThen : "-", way.fNext, way.bFree ? " free" : "");
++    }
++    char szCurrent[400];
++    DescribeDribbleWay(view.current, view.goal, szCurrent, sizeof(szCurrent));
++    char szPull[400];
++    DescribePilotTrickPull(pFielder, view.current.v3End, view.current.fEndTime, view.current.aHeading, szPull,
++        sizeof(szPull));
++    AppendDribbleText(szText, sizeof(szText), &nLength, " now %s%s%s%s)", szCurrent, view.current.bFree ? ", free" : "",
++        szPull[0] != '\0' ? "; the trick zones at its end: " : "", szPull);
++    PilotDetail(pFielder, "%s", szText);
++}
++
++// The Dribble's note, held until the chooser has judged every action this tick.
++static void PilotDribbleNote(cFielder* pFielder, const char* szText);
++static void FlushPilotDribbleNote(int nSide);
++
++// Notes the chosen way at the start, on a big turn, or when he becomes
++// cornered or free.
++static void NoteDribbleView(cFielder* pFielder, DribbleView& view)
++{
++    const DribbleWay& way = view.aWays[view.nChosen];
++    int nTurn = (s16)(unsigned short)(way.aHeading - view.aNoted);
++    nTurn = nTurn < 0 ? -nTurn : nTurn;
++    bool bCornered = view.bCornered || view.bBlocked;
++    int nFrameNow = GetFixedUpdateTask()->GetFrame();
++    int nSince = nFrameNow - view.nNoteFrame;
++    if (view.bNoted && view.bNotedCornered == bCornered
++        && (nTurn <= (int)sDribbleNoteTurn || (nSince >= 0 && GetCarrierSeconds(nSince) < sDribbleNoteInterval)))
++    {
++        return;
++    }
++    unsigned short aGoal = GetDribbleGoalDirection(view.goal, pFielder->m_DetChar.m_v3Position);
++    const DribbleWay* pStraight = &way;
++    for (int i = 0; i < view.nWays; i++)
++    {
++        if (view.aWays[i].aHeading == aGoal)
++        {
++            pStraight = &view.aWays[i];
++        }
++    }
++    char szWay[720];
++    char szStraight[320];
++    DescribeDribbleWay(way, view.goal, szWay, sizeof(szWay));
++    DescribeDribbleWay(*pStraight, view.goal, szStraight, sizeof(szStraight));
++    char szPull[400];
++    DescribePilotTrickPull(pFielder, way.v3End, way.fEndTime, way.aHeading, szPull, sizeof(szPull));
++    if (szPull[0] != '\0')
++    {
++        size_t nWay = strlen(szWay);
++        snprintf(szWay + nWay, sizeof(szWay) - nWay, ", pulled by %s", szPull);
++    }
++    DetailDribbleView(pFielder);
++    char szStart[160];
++    szStart[0] = '\0';
++    if (!view.bNoted)
++    {
++        snprintf(szStart, sizeof(szStart), "; %.1f from the goal, %.1f from the goalie, charge %.1f, run speed %.1f%s",
++            GetCarrierGoalDistance(pFielder), GetCarrierGoalieDistance(pFielder), GetBallChargeValue(g_pBall, 0),
++            pFielder->GetRunningSpeed(), pFielder->IsMushroomActive() ? " (a mushroom)" : "");
++    }
++    const char* pWhat = view.bCornered ? "cornered, no way free for %.2f s: the best"
++        : view.bBlocked                ? "no way free of the walls and the goalie for %.2f s: the best"
++        : !view.bNoted                 ? "dribbles (free %.2f s)"
++                                       : "heads elsewhere (free %.2f s)";
++    char szWhat[96];
++    snprintf(szWhat, sizeof(szWhat), pWhat, view.bBlocked ? sDribbleTurnRoom : sDribbleFreeTime);
++    static char szNote[1500];
++    if (pStraight == &way)
++    {
++        snprintf(szNote, sizeof(szNote), "%s, %s (%d ways judged)%s", szWhat, szWay, view.nWays, szStart);
++    }
++    else
++    {
++        snprintf(szNote, sizeof(szNote), "%s, %s; straight %s (%d ways judged)%s", szWhat, szWay, szStraight,
++            view.nWays, szStart);
++    }
++    PilotDribbleNote(pFielder, szNote);
++    view.bNoted = true;
++    view.aNoted = way.aHeading;
++    view.bNotedCornered = bCornered;
++    view.nNoteFrame = nFrameNow;
++}
++
++// The Dribble's judgement each tick: all ways every few ticks and at once when
++// something changes, else only the way it runs.
++static void UpdateDribbleView(cFielder* pFielder)
++{
++    NightmareTime time(NM_TIME_EV_DRIBBLE);
++    DribbleView& view = GetDribbleView(pFielder);
++    DribbleGoal goal;
++    GetDribbleGoal(pFielder, &goal);
++    int nFrame = GetFixedUpdateTask()->GetFrame();
++    view.bJudged = false;
++    const char* pWhy = NULL;
++    if (view.nFrame < 0 || nFrame < view.nFrame)
++    {
++        pWhy = "the start";
++    }
++    else if (goal.aDirection != view.goal.aDirection)
++    {
++        pWhy = "a new goal";
++    }
++    cTeam* pOtherTeam = pFielder->m_pTeam->GetOtherTeam();
++    bool abAttack[4];
++    for (int i = 0; i < 4; i++)
++    {
++        cFielder* pOpponent = pOtherTeam->GetFielder(i);
++        abAttack[i] = pOpponent != NULL && (pOpponent->IsSlideAttacking() || pOpponent->m_eActionState == ACTION_HIT);
++        if (pWhy == NULL && abAttack[i] && !view.abAttack[i])
++        {
++            pWhy = "a tackle started";
++        }
++    }
++    int nItems = 0;
++    for (int i = 0; i < 25; i++)
++    {
++        CarrierItem item;
++        nItems += GetCarrierItem(pFielder, i, &item) ? 1 : 0;
++    }
++    if (pWhy == NULL && nItems != view.nItems)
++    {
++        pWhy = nItems > view.nItems ? "an item more" : "an item less";
++    }
++    if (pWhy == NULL && nFrame - view.nFrame >= sDribbleRecheckTicks + GetNightmareLevelsBelowTop(pFielder->m_pTeam))
++    {
++        pWhy = "due";
++    }
++    view.goal = goal;
++    view.nItems = nItems;
++    for (int i = 0; i < 4; i++)
++    {
++        view.abAttack[i] = abAttack[i];
++    }
++    if (pWhy == NULL)
++    {
++        bool bWasFree = view.current.bFree;
++        JudgeDribbleWay(pFielder, goal, view.aHeading, &view.current);
++        if (bWasFree && !view.current.bFree)
++        {
++            pWhy = "its way is no longer free";
++        }
++    }
++    if (pWhy == NULL)
++    {
++        return;
++    }
++    view.bFirst = view.nFrame < 0 || nFrame < view.nFrame;
++    snDribblePaths = 0;
++    JudgeDribbleWays(pFielder, &view, view.bFirst ? pFielder->m_DetChar.m_aActualMovementDirection : view.aHeading);
++    view.nFrame = nFrame;
++    view.pWhy = pWhy;
++    view.nPaths = snDribblePaths;
++    view.bJudged = true;
++}
++
+ static float GetCarrierGoalieDistance(cFielder* pFielder)
+ {
+     return GetCarrierDistance(pFielder->m_DetChar.m_v3Position,
+@@ -1835,8 +2740,49 @@ static float GetCarrierGoalDistance(cFielder* pFielder)
+ extern float g_BallAirResistance;
+ 
+ 
++static void JudgeDribbleFromEnd(cFielder* pFielder, const nlVector3& v3Spot, float fAct, const DribbleTeleport& start,
++    float fCharge, float fDekeBack, PilotEndRun* pRun);
+ 
+ 
++// Steers the pilot straight toward a direction, without the game's avoidance
++// or smoothing, as a human would.
++void SteerPilot(cFielder* pFielder, unsigned short aDirection, float fMinLead)
++{
++    float fCos;
++    float fSin;
++    nlSinCos(&fSin, &fCos, aDirection);
++    float fRadius = GetScaledPlayerWidth(pFielder->GetTweaks(), pFielder->m_DetChar.m_fPlayerScale);
++    nlVector3 v3Target;
++    float fLead = 20.0f;
++    for (; fLead > fMinLead; fLead -= fLead > 3.0f ? 0.5f : 0.1f)
++    {
++        nlVec3Set(v3Target, pFielder->m_DetChar.m_v3Position.x + fLead * fCos,
++            pFielder->m_DetChar.m_v3Position.y + fLead * fSin, 0.0f);
++        nlVector3 v3Fixed = v3Target;
++        cField::FixOutOfBoundsPosition(v3Fixed, fRadius, false);
++        if (nlVec3DistanceSquared2D(v3Fixed, v3Target) < 0.0001f)
++        {
++            break;
++        }
++    }
++    pFielder->AddDesiredPosition(v3Target, fLead >= 3.0f ? 2.0f : 6.0f / fLead, 1.0f);
++    DesireSteering* pSteering = (DesireSteering*)GetFielderDesire(pFielder, FIELDER_DESIRE_STEERING);
++    pSteering->SetAvoidanceMultiplier(0.0f);
++    ResetSteeringHistory(pSteering);
++}
++
++void SteerPilotTo(cFielder* pFielder, const nlVector3& v3Target)
++{
++    nlVector3 v3Inside = v3Target;
++    cField::FixOutOfBoundsPosition(v3Inside, GetScaledPlayerWidth(pFielder->GetTweaks(), pFielder->m_DetChar.m_fPlayerScale),
++        false);
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    unsigned short aDirection = nlVec3DistanceSquared2D(v3Inside, v3Position) > 0.0025f
++        ? nlATan2Angle(v3Inside.y - v3Position.y, v3Inside.x - v3Position.x)
++        : pFielder->m_DetChar.m_aActualFacingDirection;
++    SteerPilot(pFielder, aDirection);
++}
++
+ // The expected value (EV) and its helpers.
+ static float ClampPilotEv(float fValue, float fMin, float fMax)
+ {
+@@ -2204,6 +3150,52 @@ static float EvOpenAfter(cFielder* pCarrier, const nlVector3& v3Spot, float fLag
+         + (1.0f - sOpenOwnShare) * EvRamp(fEndX + fSign * v3Spot.x, sOpenOwnEnd, 2.0f * fEndX - sOpenOwnEnd);
+     return sEvOpen * fShare * EvRamp(GetPilotOpenRun(pCarrier, v3Spot) - fLag, 0.0f, sOpenHorizon);
+ }
++// Dribbling on from an end: the best of about 12 Dribble ways from there,
++// valued by the situation at its end.
++static float sDribbleEndRunMin = 0.2f;
++static int sDribbleEndHeadings = 8;
++
++// The best way so far: its EV and how far it is off the goal's direction.
++struct DribbleEndBest
++{
++    float fEv;
++    int nOff;
++};
++
++static float JudgeDribbleEndWay(cFielder* pFielder, const DribbleGoal& goal, unsigned short aHeading,
++    const nlVector3& v3Spot, float fAct, const DribbleTeleport& start, float fCharge, float fDekeBack,
++    DribbleEndBest* pBest, PilotEndRun* pRun)
++{
++    DribbleWay way;
++    JudgeDribbleWay(pFielder, goal, aHeading, &way, &v3Spot, fAct, NULL, &start);
++    bool bItem = way.pItem != NULL && way.fItem < way.fTackle;
++    float fHit = GetDribbleTackleThreat(way);
++    fHit = way.fGoalie < fHit ? way.fGoalie : fHit;
++    float fFree = fHit < 90.0f ? fHit - fAct : 99.0f;
++    float fAnswers = fFree < 90.0f ? GetPilotReceiverAnswer(pFielder, fCharge, fAct, fFree, fDekeBack) : 0.0f;
++    float fLose = EvPressure(fFree) * (1.0f - fAnswers);
++    float fEv = (1.0f - fLose) * EvPosition(pFielder, way.v3End, way.fEndTime, way.aHeading)
++        - fLose * EvRisk(pFielder, way.v3End);
++    int nOff = (s16)(unsigned short)(aHeading - goal.aDirection);
++    nOff = nOff < 0 ? -nOff : nOff;
++    float fLater = fHit - pRun->fHit;
++    if (!pRun->bRun || fEv > pBest->fEv + 0.0001f
++        || (fEv > pBest->fEv - 0.0001f
++            && (fLater > 0.0001f || (fLater > -0.0001f && nOff < pBest->nOff))))
++    {
++        pBest->fEv = fEv;
++        pBest->nOff = nOff;
++        pRun->bRun = true;
++        pRun->v3End = way.v3End;
++        pRun->fEndTime = way.fEndTime > fAct ? way.fEndTime : fAct;
++        pRun->aHeading = way.aHeading;
++        pRun->fHit = fHit;
++        bool bGoalie = way.fGoalie <= GetDribbleTackleThreat(way);
++        pRun->pHit = bGoalie || bItem ? NULL : way.pTackle;
++        pRun->pItem = !bGoalie && bItem ? way.pItem : NULL;
++    }
++    return fEv;
++}
+ 
+ static void JudgeDribbleFromEnd(cFielder* pFielder, const nlVector3& v3Spot, float fAct, const DribbleTeleport& start,
+     float fCharge, float fDekeBack, PilotEndRun* pRun)
+@@ -2711,6 +3703,161 @@ static float GetPilotLastMoment(const PilotSituation& s, const PilotThreat& thre
+     return (fDeke > 0.0f && s.bDekeReady ? fLead : sPassReleaseTime) + FixedUpdateTask::GetPhysicsUpdateTick();
+ }
+ 
++// Dribble: each way is valued by the situation where it ends and the pressure
++// on it. The best way wins, with a bonus for the way it runs.
++static void ValuePilotDribbleWay(const PilotSituation& s, DribbleWay* pWay, const PilotThreat* pSeen)
++{
++    PilotThreat threat;
++    bool bThreat = pSeen != NULL ? s.bThreat : GetPilotWayThreat(s.pFielder, *pWay, false, &threat);
++    const PilotThreat& use = pSeen != NULL ? *pSeen : threat;
++    pWay->fAnswers = bThreat ? EvAnswers(s, use, false) : 0.0f;
++    PilotEnd end;
++    end.v3Spot = pWay->v3End;
++    end.fArrive = pWay->fEndTime;
++    end.aFacing = pWay->aHeading;
++    end.fHit = bThreat ? use.fContact : 99.0f;
++    end.fAnswers = pWay->fAnswers;
++    end.fGoalie = pWay->fGoalie;
++    end.fSpeed = pWay->fEndSpeed;
++    end.aMove = pWay->aEndMove;
++    end.fCharge = GetPilotChargeAfter(s.fCharge, pWay->fEndTime);
++    float fStop = end.fHit < end.fGoalie ? end.fHit : end.fGoalie;
++    end.fFree = fStop > pWay->fEndTime ? fStop - pWay->fEndTime : 0.0f;
++    end.fDekeBack = s.fDekeBack;
++    PilotEndParts parts;
++    pWay->fEv = EvPilotEnd(s.pFielder, end, &parts);
++    pWay->fPosition = parts.fPosition;
++    pWay->fOpen = parts.fOpenLag;
++    pWay->fLose = parts.fLose;
++    pWay->fLag = parts.fLag;
++    pWay->fNext = parts.next.fBest - parts.next.fRun;
++    pWay->pThen = parts.next.pThen;
++    if (bThreat && (use.bUnderWay || use.pItem != NULL) && use.fContact <= GetPilotLastMoment(s, use))
++    {
++        pWay->fEv = sEvLastMoment;
++    }
++}
++
++static int PickPilotDribbleWay(const DribbleView& view, bool bCommit)
++{
++    int nBest = -1;
++    float fBest = -99.0f;
++    for (int i = 0; i < view.nWays; i++)
++    {
++        const DribbleWay& way = view.aWays[i];
++        int nTurn = (s16)(unsigned short)(way.aHeading - view.aWays[0].aHeading);
++        if (bCommit && (nTurn < 0 ? -nTurn : nTurn) > (int)sDribbleBigTurn)
++        {
++            continue;
++        }
++        bool bStopped = GetDribbleBlock(way) < sDribbleTurnRoom;
++        float fValue = way.fEv + (i == 0 && !view.bFirst && !bStopped ? sEvKeepWay : 0.0f);
++        const DribbleWay& best = view.aWays[nBest >= 0 ? nBest : 0];
++        float fThreatGain = GetDribbleTackleThreat(way) - GetDribbleTackleThreat(best);
++        if (nBest < 0 || fValue > fBest + 0.0001f
++            || (fValue > fBest - 0.0001f
++                && (fThreatGain > 0.0001f
++                    || (fThreatGain > -0.0001f && GetDribbleBlock(way) > GetDribbleBlock(best)))))
++        {
++            nBest = i;
++            fBest = fValue;
++        }
++    }
++    return nBest >= 0 ? nBest : 0;
++}
++
++static void ChoosePilotDribbleWay(const PilotSituation& s, DribbleView* pView)
++{
++    for (int i = 0; i < pView->nWays; i++)
++    {
++        ValuePilotDribbleWay(s, &pView->aWays[i], i == 0 ? &s.threat : NULL);
++    }
++    int nSince = s.nFrame - pView->nTurnFrame;
++    bool bCommit = !pView->bFirst && nSince >= 0 && GetCarrierSeconds(nSince) < sDribbleCommitTime
++        && pView->aWays[0].bFree;
++    int nBest = PickPilotDribbleWay(*pView, bCommit);
++    int nStep = 0x10000 / sDribbleHeadings;
++    unsigned short aPick = pView->aWays[nBest].aHeading;
++    for (int k = -1; k <= 1; k += 2)
++    {
++        int nWays = pView->nWays;
++        int nIndex = AddDribbleWay(s.pFielder, pView, (unsigned short)(aPick + k * (nStep / 2)));
++        if (nIndex >= nWays)
++        {
++            ValuePilotDribbleWay(s, &pView->aWays[nIndex], NULL);
++        }
++    }
++    pView->nPaths = snDribblePaths;
++    nBest = PickPilotDribbleWay(*pView, bCommit);
++    int nTurn = (s16)(unsigned short)(pView->aWays[nBest].aHeading - pView->aHeading);
++    if (!pView->bFirst && (nTurn < 0 ? -nTurn : nTurn) > (int)sDribbleBigTurn)
++    {
++        pView->nTurnFrame = s.nFrame;
++    }
++    pView->nChosen = nBest;
++    pView->aHeading = pView->aWays[nBest].aHeading;
++    pView->current = pView->aWays[nBest];
++    pView->fChosenEv = pView->current.fEv;
++    pView->bCornered = GetDribbleTackleThreat(pView->current) < sDribbleFreeTime;
++    pView->bBlocked = !pView->bCornered && GetDribbleBlock(pView->current) < sDribbleTurnRoom;
++    if (IsPilotDribbleState(s.eState))
++    {
++        NoteDribbleView(s.pFielder, *pView);
++    }
++}
++
++class PilotDribbleEvaluator : public PilotEvaluator
++{
++public:
++    virtual int GetAction() const { return PILOT_ACTION_DRIBBLE; }
++    virtual const char* GetName() const { return "Dribble"; }
++
++    virtual bool IsPossible(const PilotSituation& s, const char** ppWhyNot)
++    {
++        int nAction = s.pFielder->m_eActionState;
++        if (s.pView == NULL || s.pView->nFrame < 0 || s.pFielder->m_pBall == NULL
++            || (nAction != ACTION_RUNNING_WB && nAction != ACTION_NEED_ACTION))
++        {
++            *ppWhyNot = "not running with the ball";
++            return false;
++        }
++        return true;
++    }
++
++    virtual void Evaluate(const PilotSituation& s, PilotOption* pOption)
++    {
++        DribbleView& view = *s.pView;
++        if (!view.bJudged)
++        {
++            ValuePilotDribbleWay(s, &view.current, &s.threat);
++            if (view.current.fEv < view.fChosenEv - sDribbleRejudgeDrop)
++            {
++                snDribblePaths = 0;
++                JudgeDribbleWays(s.pFielder, &view, view.aHeading);
++                view.nFrame = s.nFrame;
++                view.pWhy = "its way got worse";
++                view.nPaths = snDribblePaths;
++                view.bJudged = true;
++            }
++        }
++        if (view.bJudged)
++        {
++            ChoosePilotDribbleWay(s, &view);
++        }
++        const DribbleWay& way = view.current;
++        pOption->eState = PILOT_DRIBBLE;
++        pOption->aDirection = way.aHeading;
++        pOption->fEv = way.fEv;
++        AddPilotEvTerm(pOption, "position", way.fPosition);
++        AddPilotEvTerm(pOption, "open", way.fOpen);
++        AddPilotEvTerm(pOption, "lose", way.fLose);
++        AddPilotEvTerm(pOption, "answers", way.fAnswers);
++        AddPilotEvTerm(pOption, "next", way.fNext);
++        char szWay[400];
++        DescribeDribbleWay(way, view.goal, szWay, sizeof(szWay));
++        SetPilotOptionWhy(pOption, "%s%s", view.bCornered ? "cornered, " : view.bBlocked ? "blocked, " : "", szWay);
++    }
++};
+ 
+ // Whether a spot is in the opponents' half.
+ static bool IsPilotOpponentsHalf(cFielder* pFielder, const nlVector3& v3Spot)
+@@ -2794,6 +3941,7 @@ public:
+             plan.v3End.x, plan.v3End.y, szReception, fFoul, plan.nHits, plan.szWhat);
+     }
+ };
++static PilotDribbleEvaluator sPilotDribbleEvaluator;
+ 
+ PilotEvaluator* GetPilotEvaluator(int eAction)
+ {
+@@ -2826,6 +3974,18 @@ PilotEvaluator* GetPilotEvaluator(int eAction)
+     }
+ }
+ 
++// The states that judge the Dribble's ways.
++static bool IsPilotDribbleState(ePilotState eState)
++{
++    switch (eState)
++    {
++    case PILOT_DRIBBLE:
++        return true;
++    default:
++        return false;
++    }
++}
++
+ static int GetPilotStateAction(ePilotState eState)
+ {
+     switch (eState)
+@@ -3213,6 +4373,139 @@ private:
+ };
+ static PilotChooser sPilotChooser[2];
+ 
++// Steering around teammates on the Dribble's way: how far ahead to look, the
++// margin and the largest turn.
++static float sDribbleMateLook = 0.2f;
++static float sDribbleMateMargin = 0.2f;
++static float sDribbleMateMaxTurn = 25.0f;
++static int snDribbleMateAvoid[2] = { -1, -1 };
++// The last tick the Dribble steered along a wall or around a teammate.
++static int snDribbleWallFrame[2] = { -1, -1 };
++static int snDribbleMateFrame[2] = { -1, -1 };
++
++static unsigned short AvoidPilotTeammates(cFielder* pFielder, unsigned short aHeading)
++{
++    float fCos;
++    float fSin;
++    nlSinCos(&fSin, &fCos, aHeading);
++    const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++    float fSpeed = pFielder->m_DetChar.m_fActualSpeed;
++    float fWidth = GetScaledPlayerWidth(pFielder->GetTweaks(), pFielder->m_DetChar.m_fPlayerScale);
++    float fMaxTurn = sDribbleMateMaxTurn * (65536.0f / 360.0f);
++    int nTurn = 0;
++    int nBest = -1;
++    float fBestTime = 0.0f;
++    float fBestDistance = 0.0f;
++    for (int i = 0; i < 4; i++)
++    {
++        cFielder* pMate = pFielder->m_pTeam->GetFielder(i);
++        if (pMate == NULL || pMate == pFielder)
++        {
++            continue;
++        }
++        const nlVector3& v3Mate = pMate->m_DetChar.m_v3Position;
++        const nlVector3& v3MateVelocity = pMate->m_DetChar.m_v3Velocity;
++        float fRX = v3Mate.x - v3Position.x;
++        float fRY = v3Mate.y - v3Position.y;
++        if (fRX * fCos + fRY * fSin <= 0.0f)
++        {
++            continue;
++        }
++        float fUX = v3MateVelocity.x - fSpeed * fCos;
++        float fUY = v3MateVelocity.y - fSpeed * fSin;
++        float fUU = fUX * fUX + fUY * fUY;
++        float fTime = fUU > 0.0001f ? -(fRX * fUX + fRY * fUY) / fUU : 0.0f;
++        fTime = fTime < 0.0f ? 0.0f : fTime > sDribbleMateLook ? sDribbleMateLook : fTime;
++        float fAX = fRX + fUX * fTime;
++        float fAY = fRY + fUY * fTime;
++        float fClear = fWidth + GetScaledPlayerWidth(pMate->GetTweaks(), pMate->m_DetChar.m_fPlayerScale)
++            + sDribbleMateMargin;
++        float fClosest = nlSqrt(fAX * fAX + fAY * fAY, true);
++        if (fClosest >= fClear)
++        {
++            continue;
++        }
++        float fEX = fRX + v3MateVelocity.x * fTime;
++        float fEY = fRY + v3MateVelocity.y * fTime;
++        float fToMate = nlSqrt(fEX * fEX + fEY * fEY, true);
++        float fHalf = fToMate > fClear ? asinf(fClear / fToMate) : 1.5708f;
++        int nBearing = (s16)(unsigned short)(nlATan2Angle(fEY, fEX) - aHeading);
++        int nHalf = (int)(fHalf * (32768.0f / 3.14159265f));
++        int nNeed = nBearing >= 0 ? nBearing - nHalf : nBearing + nHalf;
++        if ((nBearing >= 0 && nNeed >= 0) || (nBearing < 0 && nNeed <= 0))
++        {
++            continue;
++        }
++        nNeed = nNeed > (int)fMaxTurn ? (int)fMaxTurn : nNeed < -(int)fMaxTurn ? -(int)fMaxTurn : nNeed;
++        if ((nNeed < 0 ? -nNeed : nNeed) > (nTurn < 0 ? -nTurn : nTurn))
++        {
++            nTurn = nNeed;
++            nBest = i;
++            fBestTime = fTime;
++            fBestDistance = fClosest;
++        }
++    }
++    int nSide = pFielder->m_pTeam->m_nSide & 1;
++    int nFrame = GetFixedUpdateTask()->GetFrame();
++    if (nBest >= 0 && (snDribbleMateAvoid[nSide] != nBest || nFrame - snDribbleMateFrame[nSide] > 1))
++    {
++        cFielder* pMate = pFielder->m_pTeam->GetFielder(nBest);
++        PilotNote(pFielder, "steers %.0f degrees around %s (%.1f, %.1f): it would pass %.1f from him in %.2f s",
++            (float)nTurn * (360.0f / 65536.0f), GetCarrierLabel(pMate), pMate->m_DetChar.m_v3Position.x,
++            pMate->m_DetChar.m_v3Position.y, fBestDistance, fBestTime);
++    }
++    if (nBest >= 0)
++    {
++        snDribbleMateAvoid[nSide] = nBest;
++        snDribbleMateFrame[nSide] = nFrame;
++    }
++    return (unsigned short)(aHeading + nTurn);
++}
++
++// Dribble: runs the way the chooser chose, around teammates in the way.
++class PilotDribble : public PilotState
++{
++public:
++    virtual const char* GetName() const { return "Dribble"; }
++
++    virtual bool Enter(cFielder* pFielder, const PilotNext&)
++    {
++        ResetDribbleView(pFielder);
++        return true;
++    }
++
++    virtual bool Update(cFielder* pFielder, float, PilotNext*)
++    {
++        if (pFielder->m_pBall == NULL
++            || (pFielder->m_eActionState != ACTION_RUNNING_WB && pFielder->m_eActionState != ACTION_NEED_ACTION))
++        {
++            return false;
++        }
++        const DribbleView& view = GetDribbleView(pFielder);
++        if (view.nFrame >= 0)
++        {
++            unsigned short aSteer = AvoidPilotTeammates(pFielder, view.aHeading);
++            unsigned short aAlong;
++            float fInto;
++            const nlVector3& v3Position = pFielder->m_DetChar.m_v3Position;
++            int nSide = pFielder->m_pTeam->m_nSide & 1;
++            int nFrame = GetFixedUpdateTask()->GetFrame();
++            if (GetPilotWallAlong(v3Position.x, v3Position.y, GetCarrierWidth(pFielder), aSteer, &aAlong, &fInto))
++            {
++                if (nFrame - snDribbleWallFrame[nSide] > 1)
++                {
++                    PilotNote(pFielder, "runs along the wall: heading %.0f, %.0f degrees into it, steers %.0f (speed %.1f)",
++                        GetCarrierDegrees(aSteer), fInto, GetCarrierDegrees(aAlong), pFielder->m_DetChar.m_fActualSpeed);
++                }
++                snDribbleWallFrame[nSide] = nFrame;
++                aSteer = aAlong;
++            }
++            SteerPilot(pFielder, aSteer);
++        }
++        return false;
++    }
++};
++
+ 
+ // The original desire the pilot hands its next action to, or -1.
+ static int snPilotDesireChange[2] = { -1, -1 };
+@@ -3227,6 +4520,7 @@ struct PilotMemory
+     ePilotState eFailed;
+ };
+ static PilotMemory sPilotMemory[2] = { { -1, PILOT_NONE, 0, PILOT_NONE }, { -1, PILOT_NONE, 0, PILOT_NONE } };
++static PilotDribble sPilotDribble[2];
+ 
+ static PilotState* GetPilotState(int nSide, ePilotState eState)
+ {
+@@ -3386,6 +4680,33 @@ void PilotNote(cFielder* pFielder, const char* format, ...)
+     va_end(args);
+ }
+ 
++// The held Dribble note of each side (PilotDribbleNote).
++static char sszDribbleNote[2][1500];
++static cFielder* spDribbleNoteFielder[2];
++
++static void PilotDribbleNote(cFielder* pFielder, const char* szText)
++{
++    int nSide = pFielder->m_pTeam->m_nSide & 1;
++    if (sPilotTrace[nSide].bOpen)
++    {
++        PilotNote(pFielder, "%s", szText);
++        return;
++    }
++    snprintf(sszDribbleNote[nSide], sizeof(sszDribbleNote[0]), "%s", szText);
++    spDribbleNoteFielder[nSide] = pFielder;
++}
++
++static void FlushPilotDribbleNote(int nSide)
++{
++    cFielder* pFielder = spDribbleNoteFielder[nSide];
++    if (pFielder == NULL)
++    {
++        return;
++    }
++    spDribbleNoteFielder[nSide] = NULL;
++    PilotNote(pFielder, "%s", sszDribbleNote[nSide]);
++}
++
+ void PilotDetail(cFielder* pFielder, const char* format, ...)
+ {
+     if (!IsNightmareDetailLogOn())

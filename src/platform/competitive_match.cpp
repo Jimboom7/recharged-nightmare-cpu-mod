@@ -1030,7 +1030,7 @@ extern "C" __attribute__((visibility("default"))) void charged_configure_dwc_rep
 
 // Nightmare CPU fork: whether the program asked for debug-level output (the
 // entry above comes only at log level debug): a release build's Nightmare
-// CPU traces go to the log only then (the game's AiUtil.cpp, patch 1010).
+// CPU traces go to the log only then (the game's AiUtil.cpp).
 extern "C" bool mscharged_log_level_debug(void)
 {
     return sDwcReport != 0;
